@@ -20,10 +20,10 @@ function verify(bytes: Uint8Array, expected: string, label: string) {
   }
 }
 
-const tool = spawnSync(docker ? "docker" : mkfs, [docker ? "--version" : "--help"], { stdio: "ignore" });
+const tool = spawnSync(docker ? "docker" : mkfs, docker ? ["info", "--format", "{{.ServerVersion}}"] : ["--help"], { stdio: "ignore", timeout: 15_000 });
 if (tool.error || tool.status !== 0) {
   console.error(docker
-    ? "Cannot run Docker. Install and start Docker to use --docker."
+    ? "Cannot connect to the Docker daemon. Start Docker Desktop (macOS: open -a Docker), wait until docker info succeeds, then run pnpm prepare:guest --docker again."
     : `Cannot run ${mkfs}. Install erofs-utils (macOS: brew install erofs-utils; Debian/Ubuntu: sudo apt install erofs-utils), set MKFS_EROFS, or use pnpm prepare:guest --docker.`);
   process.exit(1);
 }

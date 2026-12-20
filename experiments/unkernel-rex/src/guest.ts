@@ -69,6 +69,19 @@ export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memory
           .catch((cause) => String(cause));
         throw error;
       }
+      // Deployed Workers advance their clock across I/O, rather than during
+      // CPU-bound guest boot. Go refuses to start if CLOCK_MONOTONIC is zero.
+      stage = "wait for guest clock";
+      const clockStart = performance.now();
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        steps.guestUptime = await command(vm, "cat", ["/proc/uptime"]);
+        if (Number(steps.guestUptime.split(/\s+/)[0]) > 0) break;
+      }
+      steps.hostClockElapsedMs = String(performance.now() - clockStart);
+      if (!(Number(steps.guestUptime.split(/\s+/)[0]) > 0)) {
+        throw new Error("Guest CLOCK_MONOTONIC did not advance after waiting for host timers");
+      }
       stage = "run Rex binary";
       steps.version = await command(vm, rex, ["version"]);
       stage = "start and query Rex server";

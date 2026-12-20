@@ -110,6 +110,8 @@ Use `ssh://user@rex.example.com` in Rex for Mac's **Add Remote Host…**. The pr
 
 For a Rex SSH handshake timeout, first run `ssh -vv user@rex.example.com 'rex server status'`, then try the Rex CLI with `--timeout 60s`. The authenticated `GET /remote/diagnostics` on the Worker management URL reports guest uptime, memory, SSH and kernel logs, and Rex server status without restarting the guest. The Worker also applies Computerplease's workerd `Atomics.waitAsync` workaround to prevent short guest timer waits from freezing outside a request context.
 
+If TCP connection establishment itself times out, test `ssh -4` and `ssh -6` separately. If the client network blocks outbound TCP/22, set `REX_SPECTRUM_PORT=443` and redeploy, then connect to `ssh://user@rex.example.com:443`. This changes the Spectrum edge port only; the guest still speaks native SSH on port 2222.
+
 ## 2. Durable Object plus a Container per workspace
 
 The DO owns a revisioned checkout checkpoint. A local Docker-backed Linux container serves the HTML preview and sends revision events over WebSocket. An edit with a stale revision receives `409`. Opening a preview reapplies the saved checkpoint, including after a container is destroyed. The checkpoint covers a title and message; it is not a general filesystem snapshot or a saved process.

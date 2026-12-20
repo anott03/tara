@@ -19,6 +19,8 @@ export default Alchemy.Stack(
     const sshPublicKey = yield* Config.String("REX_SSH_PUBLIC_KEY").pipe(Config.withDefault(""));
     const spectrumZoneId = yield* Config.String("REX_SPECTRUM_ZONE_ID").pipe(Config.withDefault(""));
     const spectrumHostname = yield* Config.String("REX_SPECTRUM_HOSTNAME").pipe(Config.withDefault(""));
+    const spectrumPort = yield* Config.Int("REX_SPECTRUM_PORT").pipe(Config.withDefault(22));
+    if (spectrumPort < 1 || spectrumPort > 65535) throw new Error("REX_SPECTRUM_PORT must be between 1 and 65535");
     if (sshPublicKey && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(sshPublicKey.trim())) {
       throw new Error("REX_SSH_PUBLIC_KEY must be a single OpenSSH Ed25519 public key");
     }
@@ -44,13 +46,17 @@ export default Alchemy.Stack(
       assets: { directory: guestDirectory, runWorkerFirst: true, htmlHandling: "none" },
       env: { MACHINE: Cloudflare.DurableObject("RexMachine"), REX_PROBE_TOKEN: token, REX_ALLOWED_IPS: allowedIps, REX_REMOTE_TOKEN: remoteToken, REX_SSH_PUBLIC_KEY: sshPublicKey },
     });
-    if (spectrumZoneId && spectrumHostname) {
-      yield* Cloudflare.Spectrum.Application("RexSsh", {
+    const spectrum = spectrumZoneId && spectrumHostname
+      ? yield* Cloudflare.Spectrum.Application("RexSsh", {
         zoneId: spectrumZoneId,
         dns: { type: "CNAME", name: spectrumHostname },
-        protocol: "tcp/22", trafficType: "worker", originWorkerId: worker.workerId,
-      });
-    }
-    return { url: worker.url, ssh: spectrumHostname ? `ssh://user@${spectrumHostname}` : undefined };
+        protocol: `tcp/${spectrumPort}`, trafficType: "worker", originWorkerId: worker.workerId,
+      })
+      : undefined;
+    return {
+      url: worker.url,
+      ssh: spectrumHostname ? `ssh://user@${spectrumHostname}${spectrumPort === 22 ? "" : `:${spectrumPort}`}` : undefined,
+      spectrum: spectrum ? { appId: spectrum.appId, protocol: spectrum.protocol, hostname: spectrum.dnsName, originWorkerId: spectrum.originWorkerId } : undefined,
+    };
   }),
 );

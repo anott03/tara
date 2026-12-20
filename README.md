@@ -13,7 +13,12 @@ The probe boots Alpine ARM64, mounts a pinned Rex binary, starts Rex as UID 1000
 
 ```sh
 # Requires tar and mkfs.erofs with LZ4HC support (or set MKFS_EROFS to its path).
+# macOS: brew install erofs-utils
+# Debian/Ubuntu: sudo apt install erofs-utils
 pnpm --filter @tara/unkernel-rex prepare:guest
+# If a newer or macOS-native mkfs produces an incompatible image, use the
+# tested Ubuntu 24.04 erofs-utils 1.7.1 instead (requires running Docker):
+# pnpm --filter @tara/unkernel-rex prepare:guest --docker
 pnpm --filter @tara/unkernel-rex probe:node 96
 REX_PROBE_TOKEN=local-tara-probe pnpm --filter @tara/unkernel-rex dev
 ```

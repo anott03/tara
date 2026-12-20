@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,11 +11,21 @@ const archiveHash = "1c075ccb320c7fc9d12141b2bf11e539d044301a6989535ddc00bafc6f4
 const alpineHash = "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc";
 const output = fileURLToPath(new URL("../.artifacts/guest/", import.meta.url));
 const artifactRoot = fileURLToPath(new URL("../.artifacts/", import.meta.url));
+const mkfs = process.env.MKFS_EROFS ?? "mkfs.erofs";
+const docker = process.argv.includes("--docker");
 
 function verify(bytes: Uint8Array, expected: string, label: string) {
   if (createHash("sha256").update(bytes).digest("hex") !== expected) {
     throw new Error(`${label} failed SHA-256 verification`);
   }
+}
+
+const tool = spawnSync(docker ? "docker" : mkfs, [docker ? "--version" : "--help"], { stdio: "ignore" });
+if (tool.error || tool.status !== 0) {
+  console.error(docker
+    ? "Cannot run Docker. Install and start Docker to use --docker."
+    : `Cannot run ${mkfs}. Install erofs-utils (macOS: brew install erofs-utils; Debian/Ubuntu: sudo apt install erofs-utils), set MKFS_EROFS, or use pnpm prepare:guest --docker.`);
+  process.exit(1);
 }
 
 await Effect.runPromise(Effect.tryPromise(async () => {
@@ -35,7 +45,16 @@ await Effect.runPromise(Effect.tryPromise(async () => {
     await mkdir(rexRoot);
     execFileSync("tar", ["-xzf", archive, "-C", rexRoot, "rex"]);
     const image = join(staging, "rex.erofs");
-    execFileSync(process.env.MKFS_EROFS ?? "mkfs.erofs", ["-zlz4hc,12", "-L", "rex", image, rexRoot], { stdio: "inherit" });
+    // Match the guest's 4 KiB pages even on hosts with 16 KiB pages (Apple Silicon).
+    const options = ["-b4096", "-x-1", "-zlz4hc,12", "-L", "rex"];
+    if (docker) {
+      execFileSync("docker", ["run", "--rm", "--mount", `type=bind,source=${staging},target=/guest`,
+        "ubuntu:24.04", "sh", "-ec",
+        'apt-get update -qq && apt-get install -y -qq --no-install-recommends erofs-utils=1.7.1-1build2 && exec mkfs.erofs "$@"',
+        "mkfs.erofs", ...options, "/guest/rex.erofs", "/guest/rex-root"], { stdio: "inherit" });
+    } else {
+      execFileSync(mkfs, [...options, image, rexRoot], { stdio: "inherit" });
+    }
     const imageSize = (await stat(image)).size;
     if (imageSize > 25 * 1024 * 1024) throw new Error("Rex image exceeds the Workers asset size limit");
     await copyFile(alpine, join(staging, "alpine.erofs"));

@@ -29,8 +29,13 @@ async function readImage(assets: GuestAssets, name: string) {
   const response = await assets.getImage(name);
   if (!response.ok) throw new Error(`Guest asset ${name} unavailable: ${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength === 0 || bytes.byteLength > 25 * MiB || bytes.byteLength % 512 !== 0) {
+  if (bytes.byteLength < 4096 || bytes.byteLength > 25 * MiB || bytes.byteLength % 512 !== 0) {
     throw new Error(`Invalid guest disk size: ${name}`);
+  }
+  const superblock = new DataView(bytes.buffer, bytes.byteOffset + 1024);
+  if (superblock.getUint32(0, true) !== 0xe0f5e1e2) throw new Error(`Invalid EROFS magic: ${name}`);
+  if (superblock.getUint8(12) !== 12) {
+    throw new Error(`Unsupported EROFS block size ${2 ** superblock.getUint8(12)} in ${name}; rebuild with 4096-byte blocks`);
   }
   return imageDisk(bytes);
 }
@@ -56,7 +61,14 @@ export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memory
       steps.linux = await command(vm, "uname", ["-sm"]);
       stage = "mount Rex disk";
       await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
-      await command(vm, "mount", ["-t", "erofs", "-o", "ro", "/dev/wdb", "/mnt/rex"], "root");
+      try {
+        await command(vm, "mount", ["-t", "erofs", "-o", "ro", "/dev/wdb", "/mnt/rex"], "root");
+      } catch (error) {
+        steps.kernelLog = await command(vm, "dmesg", [], "root")
+          .then((log) => log.split("\n").slice(-25).join("\n"))
+          .catch((cause) => String(cause));
+        throw error;
+      }
       stage = "run Rex binary";
       steps.version = await command(vm, rex, ["version"]);
       stage = "start and query Rex server";

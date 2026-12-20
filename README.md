@@ -93,7 +93,7 @@ export REX_REMOTE_TOKEN=""
 pnpm deploy --stage production --force --yes
 ```
 
-Use an unused hostname in the zone. The Cloudflare API credentials need Workers deployment and Zone Settings Write permissions for the Spectrum application. Alchemy provisions the application with the deployed Worker's tag, using raw TCP and no edge TLS termination. The deployment prints the SSH URL as well as the Worker HTTPS management URL. Omitting both Spectrum settings deploys just the Worker and lets you configure Spectrum in the dashboard instead.
+Use an unused hostname in the zone. The Cloudflare API credentials need Workers deployment and Zone Settings Write permissions for the Spectrum application. Alchemy provisions the application with the deployed Worker's tag, using raw TCP (omit the `tls` field; some zones reject it even when set to `off`). The deployment prints the SSH URL as well as the Worker HTTPS management URL. Omitting both Spectrum settings deploys just the Worker and lets you configure Spectrum in the dashboard instead.
 
 Prewarm using the existing probe bearer token and the **Worker HTTPS URL**, then verify the SSH server's fingerprint against the `sshFingerprint` returned by the prewarm request:
 

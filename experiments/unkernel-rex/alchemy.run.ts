@@ -48,7 +48,7 @@ export default Alchemy.Stack(
       yield* Cloudflare.Spectrum.Application("RexSsh", {
         zoneId: spectrumZoneId,
         dns: { type: "CNAME", name: spectrumHostname },
-        protocol: "tcp/22", trafficType: "worker", originWorkerId: worker.workerId, tls: "off",
+        protocol: "tcp/22", trafficType: "worker", originWorkerId: worker.workerId,
       });
     }
     return { url: worker.url, ssh: spectrumHostname ? `ssh://user@${spectrumHostname}` : undefined };

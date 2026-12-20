@@ -40,10 +40,73 @@ async function readImage(assets: GuestAssets, name: string) {
   return imageDisk(bytes);
 }
 
-async function command(vm: KernelHandle, program: string, args: string[], user = "user") {
-  const { stdout, stderr, exitCode, signal } = await vm.exec(program, args, { user, timeout: 12_000 });
+async function command(vm: KernelHandle, program: string, args: string[], user = "user", abort?: AbortSignal) {
+  const { stdout, stderr, exitCode, signal } = await vm.exec(program, args, { user, timeout: 12_000, signal: abort });
   if (exitCode !== 0) throw new Error(`${program} ${args.join(" ")} (${signal ?? exitCode}): ${stderr || stdout}`);
   return stdout.trim();
+}
+
+async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number, steps: Record<string, string>, setStage: (stage: string) => void) {
+  let vm: KernelHandle | undefined;
+  try {
+    const [distro, rexDisk] = await Promise.all([readImage(assets, "alpine.erofs"), readImage(assets, "rex.erofs")]);
+    setStage("boot Alpine");
+    vm = await createKernel({ kernel, distro, disks: [rexDisk], worker: false, cpus: 1, jit: false, memoryMiB, memoryFallbackMiB: [] });
+    steps.linux = await command(vm, "uname", ["-sm"], "user", AbortSignal.timeout(10_000));
+    setStage("mount Rex disk");
+    await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
+    try {
+      await command(vm, "mount", ["-t", "erofs", "-o", "ro", "/dev/wdb", "/mnt/rex"], "root");
+    } catch (error) {
+      steps.kernelLog = await command(vm, "dmesg", [], "root")
+        .then((log) => log.split("\n").slice(-25).join("\n"))
+        .catch((cause) => String(cause));
+      throw error;
+    }
+    // Deployed Workers advance their clock across I/O, rather than during
+    // CPU-bound guest boot. Go refuses to start if CLOCK_MONOTONIC is zero.
+    setStage("wait for guest clock");
+    const clockStart = performance.now();
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      steps.guestUptime = await command(vm, "cat", ["/proc/uptime"]);
+      if (Number(steps.guestUptime.split(/\s+/)[0]) > 0) break;
+    }
+    steps.hostClockElapsedMs = String(performance.now() - clockStart);
+    if (!(Number(steps.guestUptime.split(/\s+/)[0]) > 0)) {
+      throw new Error("Guest CLOCK_MONOTONIC did not advance after waiting for host timers");
+    }
+    return vm;
+  } catch (error) {
+    await vm?.stop();
+    throw error;
+  }
+}
+
+export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets) {
+  return Effect.tryPromise(async () => {
+    if (guestActive) throw new Error("Guest already running in this isolate");
+    guestActive = true;
+    let vm: KernelHandle | undefined;
+    try {
+      // A cold local workerd guest occasionally never starts kwtty. Retry
+      // only before Rex has accepted any sessions, as Computerplease does.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          vm = await bootGuest(kernel, assets, 96, {}, () => {});
+          break;
+        } catch (error) {
+          if (attempt >= 1 || !["ABORTED", "ETIMEDOUT"].includes(String((error as { code?: string })?.code))) throw error;
+        }
+      }
+      await command(vm, rex, ["server", "start", "--extra-listen", "http://127.0.0.1:7297", "--allow-anonymous"]);
+      void vm.exited.then(() => { guestActive = false; });
+      return vm;
+    } catch (error) {
+      try { await vm?.stop(); } finally { guestActive = false; }
+      throw error;
+    }
+  });
 }
 
 export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number) {
@@ -55,33 +118,7 @@ export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memory
     let vm: KernelHandle | undefined;
     let stage = "load guest images";
     try {
-      const [distro, rexDisk] = await Promise.all([readImage(assets, "alpine.erofs"), readImage(assets, "rex.erofs")]);
-      stage = "boot Alpine";
-      vm = await createKernel({ kernel, distro, disks: [rexDisk], worker: false, cpus: 1, jit: false, memoryMiB, memoryFallbackMiB: [] });
-      steps.linux = await command(vm, "uname", ["-sm"]);
-      stage = "mount Rex disk";
-      await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
-      try {
-        await command(vm, "mount", ["-t", "erofs", "-o", "ro", "/dev/wdb", "/mnt/rex"], "root");
-      } catch (error) {
-        steps.kernelLog = await command(vm, "dmesg", [], "root")
-          .then((log) => log.split("\n").slice(-25).join("\n"))
-          .catch((cause) => String(cause));
-        throw error;
-      }
-      // Deployed Workers advance their clock across I/O, rather than during
-      // CPU-bound guest boot. Go refuses to start if CLOCK_MONOTONIC is zero.
-      stage = "wait for guest clock";
-      const clockStart = performance.now();
-      for (let attempt = 0; attempt < 10; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        steps.guestUptime = await command(vm, "cat", ["/proc/uptime"]);
-        if (Number(steps.guestUptime.split(/\s+/)[0]) > 0) break;
-      }
-      steps.hostClockElapsedMs = String(performance.now() - clockStart);
-      if (!(Number(steps.guestUptime.split(/\s+/)[0]) > 0)) {
-        throw new Error("Guest CLOCK_MONOTONIC did not advance after waiting for host timers");
-      }
+      vm = await bootGuest(kernel, assets, memoryMiB, steps, (value) => { stage = value; });
       stage = "run Rex binary";
       steps.version = await command(vm, rex, ["version"]);
       stage = "start and query Rex server";

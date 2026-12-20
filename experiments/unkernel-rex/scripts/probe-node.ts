@@ -9,8 +9,7 @@ if (memoryMiB !== 64 && memoryMiB !== 96) throw new Error("Use 64 or 96 MiB");
 const require = createRequire(import.meta.url);
 const kernel = await WebAssembly.compile(await readFile(require.resolve("unkernel/unkernel.wasm")));
 const result = await Effect.runPromise(probeRex(kernel, {
-  async fetch(url) {
-    const name = new URL(url).pathname.slice(1);
+  async getImage(name) {
     return new Response(await readFile(new URL(`../.artifacts/guest/${name}`, import.meta.url)));
   },
 }, memoryMiB));

@@ -23,10 +23,10 @@ function imageDisk(bytes: Uint8Array): BlockDevice {
   };
 }
 
-type GuestAssets = { fetch(url: string): Promise<Response> };
+type GuestAssets = { getImage(name: string): Promise<Response> };
 
 async function readImage(assets: GuestAssets, name: string) {
-  const response = await assets.fetch(`https://assets.invalid/${name}`);
+  const response = await assets.getImage(name);
   if (!response.ok) throw new Error(`Guest asset ${name} unavailable: ${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.byteLength === 0 || bytes.byteLength > 25 * MiB || bytes.byteLength % 512 !== 0) {

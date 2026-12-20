@@ -21,9 +21,12 @@ REX_PROBE_TOKEN=local-tara-probe pnpm --filter @tara/unkernel-rex dev
 In another terminal:
 
 ```sh
+curl -H 'Authorization: Bearer local-tara-probe' http://127.0.0.1:1337/probe/assets
 curl -X POST -H 'Authorization: Bearer local-tara-probe' 'http://127.0.0.1:1337/probe?memory=96'
 curl -H 'Authorization: Bearer local-tara-probe' http://127.0.0.1:1337/probe
 ```
+
+For a hosted deployment, run `pnpm exec alchemy profile edit --profile default --add Cloudflare` from `experiments/unkernel-rex`, set `REX_PROBE_TOKEN`, and run `pnpm deploy --stage production --yes`. If the guest image load returns `404`, redeploy with `--force` and query `GET /probe/assets` at the deployed URL. Both image statuses should be `200`. The stack checks the image files before deployment. The incoming Worker now streams its own version's assets to the DO over RPC, avoiding an independently selected DO version's asset manifest.
 
 The **full probe passed at 96 MiB inside the local Alchemy/workerd Durable Object** in about 8.7 seconds. `POST` returned `200` with the PTY marker, and `GET` returned the saved result after a full local restart. At **64 MiB**, Rex started and created the session, but the capture command crashed with `SIGBUS` (`500`). The Node baseline also passed at 96 MiB. The guest uses Rex `1.0.2-preview.3` on a 24,686,592-byte LZ4HC EROFS image; the earlier LZMA image failed to mount at both tested memory sizes.
 

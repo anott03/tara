@@ -123,6 +123,8 @@ async function startSsh(vm: KernelHandle, ssh: NonNullable<RemoteOptions["ssh"]>
     // OpenSSH also uses the TCP forwarding permission table for Unix sockets.
     // Allow local forwarding so Rex can connect to its remote Unix socket.
     "AllowTcpForwarding local", "AllowStreamLocalForwarding local", "PermitTunnel no",
+    "MaxStartups 2:50:4", "MaxSessions 4", "LoginGraceTime 30",
+    "ClientAliveInterval 30", "ClientAliveCountMax 4",
     "PidFile /run/sshd.pid", "",
   ].join("\n"));
   await command(vm, "/usr/sbin/sshd", ["-t", "-f", "/etc/ssh/sshd_config"], "root");

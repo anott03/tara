@@ -17,6 +17,7 @@ interface Env {
 }
 
 const images = ["alpine.erofs", "rex.erofs", "ssh.erofs"] as const;
+const maxSshConnections = 4;
 
 // Resolve static assets from the incoming Worker's version, rather than the
 // Durable Object's independently selected version. Stream the bytes via RPC.
@@ -35,6 +36,7 @@ class GuestAssetSource extends RpcTarget {
 
 export class RexMachine extends DurableObject<Env> {
   private remote?: Promise<KernelHandle>;
+  private sshConnections = 0;
 
   async prepare(assets: Pick<GuestAssetSource, "getImage">) {
     if (!this.remote) {
@@ -61,15 +63,26 @@ export class RexMachine extends DurableObject<Env> {
 
   async ssh(socket: Socket, assets: Pick<GuestAssetSource, "getImage">) {
     if (!this.env.REX_SSH_PUBLIC_KEY) throw new Error("SSH disabled");
-    await this.prepare(assets);
-    const vm = await this.remote!;
-    const guest = await vm.connect(2222);
+    if (this.sshConnections >= maxSshConnections) {
+      await socket.close();
+      return;
+    }
+    this.sshConnections++;
     try {
-      const upload = socket.readable.pipeTo(guest.writable);
-      const download = guest.readable.pipeTo(socket.writable);
-      await Promise.all([upload, download]);
+      await this.prepare(assets);
+      const vm = await this.remote!;
+      const guest = await vm.connect(2222);
+      try {
+        await Promise.race([
+          socket.readable.pipeTo(guest.writable),
+          guest.readable.pipeTo(socket.writable),
+          socket.closed,
+        ]);
+      } finally {
+        await Promise.allSettled([guest.close(), socket.close()]);
+      }
     } finally {
-      await Promise.allSettled([guest.close(), socket.close()]);
+      this.sshConnections--;
     }
   }
 

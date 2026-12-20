@@ -108,6 +108,8 @@ rex -S "ssh://user@$REX_SPECTRUM_HOSTNAME" capture -s cloudflare
 
 Use `ssh://user@rex.example.com` in Rex for Mac's **Add Remote Host…**. The private key stays with the client's SSH agent or SSH config. Password and root SSH logins are disabled. Local workerd testing of the raw TCP listener verified the actual Rex CLI, terminal input and capture, rejection of an unauthorized key, and persistence of the SSH host key across guest stop/start. Public Spectrum ingress remains to be verified on the hosted zone.
 
+For a Rex SSH handshake timeout, first run `ssh -vv user@rex.example.com 'rex server status'`, then try the Rex CLI with `--timeout 60s`. The authenticated `GET /remote/diagnostics` on the Worker management URL reports guest uptime, memory, SSH and kernel logs, and Rex server status without restarting the guest. The Worker also applies Computerplease's workerd `Atomics.waitAsync` workaround to prevent short guest timer waits from freezing outside a request context.
+
 ## 2. Durable Object plus a Container per workspace
 
 The DO owns a revisioned checkout checkpoint. A local Docker-backed Linux container serves the HTML preview and sends revision events over WebSocket. An edit with a stale revision receives `409`. Opening a preview reapplies the saved checkpoint, including after a container is destroyed. The checkpoint covers a title and message; it is not a general filesystem snapshot or a saved process.

@@ -38,7 +38,7 @@ export default Alchemy.Stack(
     });
     const worker = yield* Cloudflare.Worker("Probe", {
       main: join(import.meta.dirname, "src/worker.ts"),
-      compatibility: { date: "2026-11-17", flags: ["nodejs_compat"] },
+      compatibility: { date: "2026-11-17", flags: ["nodejs_compat", "no_handle_cross_request_promise_resolution"] },
       build: { input: { resolve: { alias: { ws: fileURLToPath(import.meta.resolve("ws")) } } } },
       limits: { cpuMs: 300_000 },
       assets: { directory: guestDirectory, runWorkerFirst: true, htmlHandling: "none" },

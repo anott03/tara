@@ -1,3 +1,4 @@
+import "./workerd-clock.ts";
 import { DurableObject, RpcTarget } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
@@ -80,6 +81,20 @@ export class RexMachine extends DurableObject<Env> {
     return result.stdout.trim();
   }
 
+  async remoteDiagnostics() {
+    if (!this.remote) return Response.json({ running: false });
+    const vm = await this.remote;
+    const result = await vm.exec("/bin/sh", ["-c", `
+      echo '--- uptime ---'; cat /proc/uptime
+      echo '--- memory ---'; free -m
+      echo '--- Rex processes ---'; ps | grep -E 'rex|sshd' || true
+      echo '--- SSH log ---'; tail -n 30 /var/log/sshd.log 2>/dev/null || true
+      echo '--- kernel log ---'; dmesg | tail -n 20
+    `], { user: "root", timeout: 8_000, signal: AbortSignal.timeout(10_000) });
+    const rex = await vm.exec("/mnt/rex/rex", ["server", "status"], { user: "user", timeout: 8_000, signal: AbortSignal.timeout(10_000) });
+    return Response.json({ running: true, guest: result.stdout, rex: rex.stdout, rexError: rex.stderr, rexExitCode: rex.exitCode });
+  }
+
   async stopRemote() {
     const pending = this.remote;
     if (pending) {
@@ -133,7 +148,7 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
     const diagnostics = pathname === "/probe/assets" && request.method === "GET";
-    const remoteControl = ["/remote/start", "/remote/stop", "/remote/check"].includes(pathname);
+    const remoteControl = ["/remote/start", "/remote/stop", "/remote/check", "/remote/diagnostics"].includes(pathname);
     const ip = request.headers.get("cf-connecting-ip");
     const allowedIp = !!ip && !!env.REX_ALLOWED_IPS?.split(",").map((value) => value.trim()).includes(ip);
     if (pathname !== "/probe" && pathname !== "/probe/assets" && !remoteControl) {
@@ -176,6 +191,11 @@ export default {
       return Response.json({ ok, assets }, { status: ok ? 200 : 500 });
     }
     const machine = env.MACHINE.getByName("rex-probe");
+    if (pathname === "/remote/diagnostics") {
+      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      try { return await machine.remoteDiagnostics(); }
+      catch (error) { return Response.json({ running: true, error: String(error) }, { status: 502 }); }
+    }
     if (remoteControl) {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
       try {

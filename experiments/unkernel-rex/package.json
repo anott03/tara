@@ -1,0 +1,24 @@
+{
+  "name": "@tara/unkernel-rex",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "prepare:guest": "node scripts/prepare-guest.ts",
+    "probe:node": "node scripts/probe-node.ts",
+    "dev": "alchemy dev --no-input",
+    "deploy": "alchemy deploy --no-input"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-node": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1",
+    "unkernel": "0.3.0-261211-8c60aa6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261216.1",
+    "@types/node": "^24",
+    "typescript": "6.0.3"
+  }
+}

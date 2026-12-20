@@ -1,0 +1,11 @@
+node_modules/
+.alchemy/
+.wrangler/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+.artifacts/
+dist/
+*.tsbuildinfo

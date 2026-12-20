@@ -1,0 +1,25 @@
+{
+  "name": "do-edits",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev:alchemy": "alchemy dev --no-input",
+    "dev": "wrangler dev --local --ip 127.0.0.1",
+    "test": "node --test test/local.test.ts"
+  },
+  "dependencies": {
+    "effect": "~4.2.0"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@cloudflare/workers-types": "5.20261216.1",
+    "@effect/platform-node": "~4.2.0",
+    "@types/node": "^24.0.0",
+    "alchemy": "2.0.0-beta.88",
+    "typescript": "5.9.3",
+    "wrangler": "4.175.0"
+  }
+}

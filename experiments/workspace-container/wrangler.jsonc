@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workspace-container-prototype",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-17",
+  "containers": [
+    {
+      "name": "workspace",
+      "class_name": "Workspace",
+      "image": "./container/Dockerfile",
+      "image_build_context": "./container",
+      "max_instances": 4,
+      "instance_type": "dev"
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "WORKSPACES", "class_name": "Workspace" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workspace"] }]
+}

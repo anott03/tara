@@ -1,0 +1,15 @@
+name = "do-edits"
+main = "src/worker.ts"
+compatibility_date = "2026-11-15"
+
+[[durable_objects.bindings]]
+name = "WORKSPACES"
+class_name = "SourceWorkspace"
+
+[[durable_objects.bindings]]
+name = "TASKS"
+class_name = "EditTask"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SourceWorkspace", "EditTask"]

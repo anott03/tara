@@ -24,6 +24,10 @@ function imageDisk(bytes: Uint8Array): BlockDevice {
 }
 
 type GuestAssets = { getImage(name: string): Promise<Response> };
+export interface RemoteOptions {
+  http: boolean;
+  ssh?: { publicKey: string; hostKey?: string; saveHostKey(key: string): Promise<void> };
+}
 
 async function readImage(assets: GuestAssets, name: string) {
   const response = await assets.getImage(name);
@@ -46,12 +50,13 @@ async function command(vm: KernelHandle, program: string, args: string[], user =
   return stdout.trim();
 }
 
-async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number, steps: Record<string, string>, setStage: (stage: string) => void) {
+async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number, steps: Record<string, string>, setStage: (stage: string) => void, ssh = false) {
   let vm: KernelHandle | undefined;
   try {
     const [distro, rexDisk] = await Promise.all([readImage(assets, "alpine.erofs"), readImage(assets, "rex.erofs")]);
+    const disks = ssh ? [rexDisk, await readImage(assets, "ssh.erofs")] : [rexDisk];
     setStage("boot Alpine");
-    vm = await createKernel({ kernel, distro, disks: [rexDisk], worker: false, cpus: 1, jit: false, memoryMiB, memoryFallbackMiB: [] });
+    vm = await createKernel({ kernel, distro, disks, worker: false, cpus: 1, jit: false, memoryMiB, memoryFallbackMiB: [] });
     steps.linux = await command(vm, "uname", ["-sm"], "user", AbortSignal.timeout(10_000));
     setStage("mount Rex disk");
     await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
@@ -83,7 +88,46 @@ async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memory
   }
 }
 
-export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets) {
+async function writeGuestFile(vm: KernelHandle, path: string, data: string) {
+  const result = await vm.exec("/bin/sh", ["-c", 'umask 077; cat > "$1"', "sh", path], { user: "root", input: data });
+  if (result.exitCode !== 0) throw new Error(`Writing ${path}: ${result.stderr}`);
+}
+
+async function startSsh(vm: KernelHandle, ssh: NonNullable<RemoteOptions["ssh"]>) {
+  await command(vm, "/bin/sh", ["-ec", `
+    mkdir -p /mnt/ssh /etc/ssh /var/empty /run/sshd /usr/lib/ssh
+    mount -t erofs -o ro /dev/wdc /mnt/ssh
+    ln -sf /mnt/rex/rex /usr/bin/rex
+    ln -sf /mnt/ssh/usr/sbin/sshd /usr/sbin/sshd
+    ln -sf /mnt/ssh/usr/bin/ssh-keygen /usr/bin/ssh-keygen
+    for file in /mnt/ssh/usr/lib/ssh/*; do ln -sf "$file" /usr/lib/ssh/; done
+    for file in /mnt/ssh/usr/lib/libcrypto.so.3 /mnt/ssh/usr/lib/libz.so.1*; do ln -sf "$file" /usr/lib/; done
+    # Unlock the account for key login; password authentication is disabled.
+    sed -i 's/^user:[^:]*:/user:*:/' /etc/shadow
+    chmod 755 /var/empty
+  `], "root");
+  const hostKeyPath = "/etc/ssh/ssh_host_ed25519_key";
+  if (ssh.hostKey) {
+    await writeGuestFile(vm, hostKeyPath, ssh.hostKey);
+  } else {
+    await command(vm, "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", hostKeyPath], "root");
+    await ssh.saveHostKey(await command(vm, "cat", [hostKeyPath], "root") + "\n");
+  }
+  await writeGuestFile(vm, "/etc/ssh/authorized_keys", ssh.publicKey.trim() + "\n");
+  await command(vm, "chmod", ["644", "/etc/ssh/authorized_keys"], "root");
+  await writeGuestFile(vm, "/etc/ssh/sshd_config", [
+    "Port 2222", "ListenAddress 127.0.0.1", `HostKey ${hostKeyPath}`,
+    "AuthorizedKeysFile /etc/ssh/authorized_keys", "AuthenticationMethods publickey",
+    "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PermitRootLogin no",
+    "AllowUsers user", "UseDNS no", "AllowAgentForwarding no", "X11Forwarding no",
+    "AllowTcpForwarding no", "AllowStreamLocalForwarding yes", "PermitTunnel no",
+    "PidFile /run/sshd.pid", "",
+  ].join("\n"));
+  await command(vm, "/usr/sbin/sshd", ["-t", "-f", "/etc/ssh/sshd_config"], "root");
+  await command(vm, "/usr/sbin/sshd", ["-f", "/etc/ssh/sshd_config", "-E", "/var/log/sshd.log"], "root");
+}
+
+export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets, options: RemoteOptions) {
   return Effect.tryPromise(async () => {
     if (guestActive) throw new Error("Guest already running in this isolate");
     guestActive = true;
@@ -93,13 +137,14 @@ export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets) 
       // only before Rex has accepted any sessions, as Computerplease does.
       for (let attempt = 0; ; attempt++) {
         try {
-          vm = await bootGuest(kernel, assets, 96, {}, () => {});
+          vm = await bootGuest(kernel, assets, 96, {}, () => {}, !!options.ssh);
           break;
         } catch (error) {
           if (attempt >= 1 || !["ABORTED", "ETIMEDOUT"].includes(String((error as { code?: string })?.code))) throw error;
         }
       }
-      await command(vm, rex, ["server", "start", "--extra-listen", "http://127.0.0.1:7297", "--allow-anonymous"]);
+      if (options.ssh) await startSsh(vm, options.ssh);
+      await command(vm, rex, ["server", "start", ...(options.http ? ["--extra-listen", "http://127.0.0.1:7297", "--allow-anonymous"] : [])]);
       void vm.exited.then(() => { guestActive = false; });
       return vm;
     } catch (error) {

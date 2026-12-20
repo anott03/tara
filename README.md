@@ -63,7 +63,50 @@ rex -S "$REX_URL" send -s remote-test --submit 'uname -a'
 
 In Rex for Mac, use **Add Remote Host…** and enter the same HTTPS URL. No local proxy or Spectrum application is needed for this transport. To shut down the guest and end its sessions, call `POST /remote/stop` with the probe bearer token. The bounded `/probe` returns busy while the interactive guest is running.
 
+If the client is rejected with `403`, diagnose the IP allowlist with `GET /remote/check` using the probe bearer token. Rex does not expose a custom Authorization header option, and its CLI rejects passwords in a host URL. For the HTTPS experiment, a separate optional URL token can authenticate the native client without a stable IP:
+
+```sh
+export REX_REMOTE_TOKEN="$(openssl rand -hex 32)"
+export REX_ALLOWED_IPS=""
+pnpm deploy --stage production --force --yes
+rex -S "$REX_URL/r/$REX_REMOTE_TOKEN" --timeout 60s ls
+```
+
+Use the same full URL in the Mac app. The Worker validates the token before booting the guest and removes the prefix before forwarding requests. Treat this URL as a password: it may appear in client settings, command history, and Cloudflare request logs. Keep it separate from the probe token and rotate or unset it when the experiment ends. SSH public-key authentication is the intended next transport.
+
 The native Rex CLI passed session listing, creation, capture, input, and reconnect across independent requests against local workerd. After stopping the interactive guest, the bounded probe also passed. Hosted HTTPS and the Mac GUI remain to be verified. The live guest is in-memory; a DO eviction, redeployment, or explicit stop can lose its sessions and filesystem changes.
+
+### Native Rex client over SSH and Spectrum
+
+The preferred remote transport is native SSH. Spectrum passes TCP port 22 to the Worker's `connect()` handler, which transfers the socket to the Durable Object over RPC. The DO connects to OpenSSH on the guest loopback at port 2222. OpenSSH authenticates the configured Ed25519 key and logs in as `user` (UID 1000); Rex uses its normal SSH transport and Unix socket. The DO stores its generated Ed25519 host key so the SSH fingerprint survives guest restarts.
+
+From `experiments/unkernel-rex` on your Mac, with Docker running and the original guest images already prepared:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm prepare:ssh --docker
+export REX_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+export REX_SPECTRUM_ZONE_ID="YOUR_CLOUDFLARE_ZONE_ID"
+export REX_SPECTRUM_HOSTNAME="rex.example.com"
+export REX_ALLOWED_IPS=""
+export REX_REMOTE_TOKEN=""
+pnpm deploy --stage production --force --yes
+```
+
+Use an unused hostname in the zone. The Cloudflare API credentials need Workers deployment and Zone Settings Write permissions for the Spectrum application. Alchemy provisions the application with the deployed Worker's tag, using raw TCP and no edge TLS termination. The deployment prints the SSH URL as well as the Worker HTTPS management URL. Omitting both Spectrum settings deploys just the Worker and lets you configure Spectrum in the dashboard instead.
+
+Prewarm using the existing probe bearer token and the **Worker HTTPS URL**, then verify the SSH server's fingerprint against the `sshFingerprint` returned by the prewarm request:
+
+```sh
+curl -fsS --max-time 60 -X POST -H "Authorization: Bearer $REX_PROBE_TOKEN" "$REX_URL/remote/start"
+ssh "user@$REX_SPECTRUM_HOSTNAME" 'id; rex server status'
+rex -S "ssh://user@$REX_SPECTRUM_HOSTNAME" --timeout 60s ls
+rex -S "ssh://user@$REX_SPECTRUM_HOSTNAME" new cloudflare
+rex -S "ssh://user@$REX_SPECTRUM_HOSTNAME" send -s cloudflare --submit 'uname -a'
+rex -S "ssh://user@$REX_SPECTRUM_HOSTNAME" capture -s cloudflare
+```
+
+Use `ssh://user@rex.example.com` in Rex for Mac's **Add Remote Host…**. The private key stays with the client's SSH agent or SSH config. Password and root SSH logins are disabled. Local workerd testing of the raw TCP listener verified the actual Rex CLI, terminal input and capture, rejection of an unauthorized key, and persistence of the SSH host key across guest stop/start. Public Spectrum ingress remains to be verified on the hosted zone.
 
 ## 2. Durable Object plus a Container per workspace
 

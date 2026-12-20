@@ -2,6 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,11 +15,24 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const token = yield* Config.Redacted("REX_PROBE_TOKEN");
     const allowedIps = yield* Config.String("REX_ALLOWED_IPS").pipe(Config.withDefault(""));
+    const remoteToken = yield* Config.Redacted("REX_REMOTE_TOKEN").pipe(Config.withDefault(Redacted.make("")));
+    const sshPublicKey = yield* Config.String("REX_SSH_PUBLIC_KEY").pipe(Config.withDefault(""));
+    const spectrumZoneId = yield* Config.String("REX_SPECTRUM_ZONE_ID").pipe(Config.withDefault(""));
+    const spectrumHostname = yield* Config.String("REX_SPECTRUM_HOSTNAME").pipe(Config.withDefault(""));
+    if (sshPublicKey && !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(sshPublicKey.trim())) {
+      throw new Error("REX_SSH_PUBLIC_KEY must be a single OpenSSH Ed25519 public key");
+    }
+    if ((spectrumZoneId || spectrumHostname) && (!spectrumZoneId || !spectrumHostname || !sshPublicKey)) {
+      throw new Error("Spectrum requires REX_SPECTRUM_ZONE_ID, REX_SPECTRUM_HOSTNAME and REX_SSH_PUBLIC_KEY");
+    }
+    if (Redacted.value(remoteToken) && !/^[A-Za-z0-9_-]{32,128}$/.test(Redacted.value(remoteToken))) {
+      throw new Error("REX_REMOTE_TOKEN must be 32–128 URL-safe characters");
+    }
     yield* Effect.promise(async () => {
-      for (const name of ["alpine.erofs", "rex.erofs"]) {
+      for (const name of ["alpine.erofs", "rex.erofs", ...(sshPublicKey ? ["ssh.erofs"] : [])]) {
         const file = await stat(join(guestDirectory, name)).catch(() => undefined);
         if (!file?.isFile() || file.size === 0 || file.size > 25 * 1024 * 1024 || file.size % 512 !== 0) {
-          throw new Error(`Missing or invalid guest image ${name} in ${guestDirectory}; run pnpm prepare:guest first`);
+          throw new Error(`Missing or invalid guest image ${name} in ${guestDirectory}; run pnpm ${name === "ssh.erofs" ? "prepare:ssh" : "prepare:guest"} first`);
         }
       }
     });
@@ -28,8 +42,15 @@ export default Alchemy.Stack(
       build: { input: { resolve: { alias: { ws: fileURLToPath(import.meta.resolve("ws")) } } } },
       limits: { cpuMs: 300_000 },
       assets: { directory: guestDirectory, runWorkerFirst: true, htmlHandling: "none" },
-      env: { MACHINE: Cloudflare.DurableObject("RexMachine"), REX_PROBE_TOKEN: token, REX_ALLOWED_IPS: allowedIps },
+      env: { MACHINE: Cloudflare.DurableObject("RexMachine"), REX_PROBE_TOKEN: token, REX_ALLOWED_IPS: allowedIps, REX_REMOTE_TOKEN: remoteToken, REX_SSH_PUBLIC_KEY: sshPublicKey },
     });
-    return { url: worker.url };
+    if (spectrumZoneId && spectrumHostname) {
+      yield* Cloudflare.Spectrum.Application("RexSsh", {
+        zoneId: spectrumZoneId,
+        dns: { type: "CNAME", name: spectrumHostname },
+        protocol: "tcp/22", trafficType: "worker", originWorkerId: worker.workerId, tls: "off",
+      });
+    }
+    return { url: worker.url, ssh: spectrumHostname ? `ssh://user@${spectrumHostname}` : undefined };
   }),
 );

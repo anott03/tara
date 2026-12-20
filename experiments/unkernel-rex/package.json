@@ -5,6 +5,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "prepare:guest": "node scripts/prepare-guest.ts",
+    "prepare:ssh": "node scripts/prepare-ssh.ts",
     "probe:node": "node scripts/probe-node.ts",
     "dev": "alchemy dev --no-input",
     "deploy": "alchemy deploy --no-input"

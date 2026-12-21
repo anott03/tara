@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
+    "lint": "oxlint .",
+    "lint:fix": "oxlint . --fix",
     "prepare:guest": "node scripts/prepare-guest.ts",
     "prepare:ssh": "node scripts/prepare-ssh.ts",
     "probe:node": "node scripts/probe-node.ts",
@@ -19,9 +21,12 @@
     "ws": "8.23.3"
   },
   "devDependencies": {
+    "@cloudflare/oxlint-config": "0.3.0",
     "@cloudflare/workers-types": "5.20261216.1",
     "@types/node": "^24",
     "@types/ws": "8.18.2",
+    "oxlint": "^1.98.0",
+    "tsrs": "^7.1.0",
     "typescript": "6.0.3"
   }
 }

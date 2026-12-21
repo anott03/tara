@@ -74,7 +74,7 @@ rex -S "$REX_URL/r/$REX_REMOTE_TOKEN" --timeout 60s ls
 
 Use the same full URL in the Mac app. The Worker validates the token before booting the guest and removes the prefix before forwarding requests. Treat this URL as a password: it may appear in client settings, command history, and Cloudflare request logs. Keep it separate from the probe token and rotate or unset it when the experiment ends. SSH public-key authentication is the intended next transport.
 
-The native Rex CLI passed session listing, creation, capture, input, and reconnect across independent requests against local workerd. After stopping the interactive guest, the bounded probe also passed. Hosted HTTPS and the Mac GUI remain to be verified. The live guest is in-memory; a DO eviction, redeployment, or explicit stop can lose its sessions and filesystem changes.
+The native Rex CLI passed session listing, creation, capture, input, and reconnect across independent requests against local workerd. After stopping the interactive guest, the bounded probe also passed. Hosted HTTPS and the Mac GUI remain to be verified. The guest's live processes are in memory; a DO eviction, redeployment, or explicit stop can terminate its sessions. Guest files are backed by SQLite and survive a normal stop/start.
 
 ### Native Rex client over SSH and Spectrum
 
@@ -110,6 +110,40 @@ Use `ssh://user@rex.example.com` in Rex for Mac's **Add Remote Host…**. The pr
 
 For a Rex SSH handshake timeout, first run `ssh -vv user@rex.example.com 'rex server status'`, then try the Rex CLI with `--timeout 60s`. The authenticated `GET /remote/diagnostics` on the Worker management URL reports guest uptime, memory, SSH and kernel logs, and Rex server status without restarting the guest. The Worker also applies Computerplease's workerd `Atomics.waitAsync` workaround to prevent short guest timer waits from freezing outside a request context.
 
+The guest continues running after an SSH or Rex client disconnects. A Durable Object alarm maintains the guest and, if the object resets, starts a new kernel when the persisted desired state is running. The writable ext4 disk and SSH host key survive guest restarts; kernel memory and running processes do not. The guest has 96 MiB RAM and 128 MiB zswap-backed swap, with immutable guest images cached in small SQLite chunks to reduce isolate memory usage. Outbound guest networking permits public IPv4 HTTP/HTTPS and DNS; some Cloudflare destinations use a fetch bridge and a private guest trust CA. The bridge does not support outbound WebSocket upgrades, non-HTTP protocols on port 443, or IPv6.
+
+`REX_ALARM_INTERVAL_MS` defaults to `15000` and controls the maintenance alarm. `REX_SSH_IDLE_TIMEOUT_MS` defaults to `900000`; `REX_SSH_MAX_LIFETIME_MS` defaults to `0` (no fixed connection lifetime). These are application policies; hosted platform resets and limits can still interrupt running processes.
+
+#### Observability and linting
+
+The Worker enables Cloudflare Workers Logs and Traces by default. Effect spans for boot, SSH and shutdown appear in the native trace pipeline. Set `REX_OBSERVABILITY_SAMPLING_RATE` to a value from 0 to 1 to change sampling, or optionally configure `REX_OTEL_ENDPOINT` (collector base HTTPS URL) and `REX_OTEL_AUTH_TOKEN` to export logs and traces via Cloudflare's OTLP destinations. Explicit `REX_OTEL_TRACES_ENDPOINT` and `REX_OTEL_LOGS_ENDPOINT` override the derived URLs. Run `pnpm check` and `pnpm lint` from `experiments/unkernel-rex` to verify TypeScript and the Cloudflare Oxlint preset.
+
+#### Repeatable local and hosted verification
+
+`scripts/verify-ssh.ts` exercises native Rex over SSH with an isolated `HOME`/XDG state and SSH wrapper, so it does not touch a developer's local Rex server. It checks prewarm, SSH authentication and host-key fingerprint, guest metrics, Rex listing, a heartbeat session across client disconnect, multiple concurrent attach/capture/event clients, session kill and process cleanup, optional stop/start durable disk persistence, and resource metrics. It writes a JSON report (default `.artifacts/verify-ssh/<runId>/report.json`) and exits non-zero only for failed checks; `skip` and `expected-loss` are reported explicitly.
+
+```sh
+cd experiments/unkernel-rex
+node scripts/verify-ssh.ts --local
+```
+
+To verify that a detached process continues executing for 30 minutes instead of just surviving a quick reconnect, run `node scripts/verify-ssh.ts --local --disconnect-ms 1800000`. The harness checks that the heartbeat counter advances substantially throughout the interval.
+
+The integrated local run on December 21, 2026 passed all nine checks with `--disconnect-ms 960000`: the detached process produced 955 heartbeat ticks over 960 seconds, then Rex reconnected to the same session. Guest files and SSH identity survived a subsequent stop/start, and workerd logged no errors. A separate integrated SSH test successfully fetched HTTP content and HTTPS content from Cloudflare and GitHub inside the guest. Local workerd RSS increased by approximately 164 MiB at guest boot; process RSS is not equivalent to Cloudflare's isolate memory accounting, so the hosted memory budget still needs measurement.
+
+`--local` builds the current Worker bundle into `.artifacts/verify-local/bundle` and starts local `workerd` with a TCP SSH listener on `127.0.0.1:12722` and an HTTP management listener on `127.0.0.1:12723`. It uses SQLite-backed `localDisk` Durable Object storage and cleans `.artifacts/verify-local/do-storage` at the start of each run. Useful flags: `--ssh-port N`, `--http-port N`, `--storage-dir DIR` (reuse DO storage), `--skip-disk`, `--heartbeat-ms N`, `--disconnect-ms N`, and `--idle-probe-ms N` (idle eviction probe). `node scripts/local-workerd.ts` starts the same local stack standalone and prints its URLs, local token, and work directory.
+
+For an existing hosted or remote target (the harness never deploys):
+
+```sh
+export REX_SSH_URL="ssh://user@rex.example.com"   # or ssh://user@rex.example.com:443
+export REX_URL="https://your-worker.workers.dev"  # optional management URL
+export REX_PROBE_TOKEN="..."                       # required with REX_URL
+node scripts/verify-ssh.ts --identity ~/.ssh/id_ed25519
+```
+
+The harness uses the installed Rex CLI's `send` plus `send-key enter` rather than `--submit`, which is not present in all CLI builds. Use `--rex-bin PATH` (or `REX_BIN`) to select a client matching the guest; the workspace's downloaded preview client is at `.artifacts/rex-amd64/rex` when the host `rex` is older. Pass `--allow-stop` only when you want the management URL to permit `POST /remote/stop` for the durable disk stop/start check. Without `REX_URL`, the first SSH connection boots the guest and management-dependent checks are skipped. `--known-hosts PATH` enables strict host-key checking; otherwise an isolated `known_hosts` is used and compared with the prewarm fingerprint when available. Local `workerd` does not enforce hosted CPU, memory, or Durable Object limits, so use `--idle-probe-ms` and hosted observability/analytics for those measurements.
+
 If TCP connection establishment itself times out, test `ssh -4` and `ssh -6` separately. If the client network blocks outbound TCP/22, set `REX_SPECTRUM_PORT=443` and redeploy, then connect to `ssh://user@rex.example.com:443`. This changes the Spectrum edge port only; the guest still speaks native SSH on port 2222.
 
 ## 2. Durable Object plus a Container per workspace
@@ -139,4 +173,4 @@ All six Wrangler integration tests passed. The local Alchemy run also verified c
 
 - Use DO-only when the job is to stage and apply text patches with conflict detection.
 - Use a DO plus a Container when the workspace needs Linux execution or live previews. Persist the parts of the workspace you need to reconstruct after a stop.
-- Rex in unkernel works for the bounded probe on hosted Workers and interactive native CLI access in local workerd; hosted interactive access, snapshots, and durable guest filesystems remain to be verified.
+- Rex in unkernel works for the bounded probe on hosted Workers and interactive native CLI access, detached processes, and durable guest filesystems in local workerd; hosted interactive access and snapshots remain to be verified.

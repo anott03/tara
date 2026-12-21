@@ -3,6 +3,10 @@ import { Writable } from "node:stream";
 import * as ws from "ws";
 import type { GuestSocket } from "unkernel/web";
 
+const maxPayload = 16 * 1024 * 1024;
+const maxQueuedBytes = 4 * 1024 * 1024;
+const handshakeTimeoutMs = 15_000;
+
 // ws exposes its framing primitives at runtime, but @types/ws only describes
 // the higher-level TCP client. The guest transport is a vsock byte stream.
 const { Receiver, Sender } = ws as unknown as {
@@ -17,6 +21,9 @@ const { Receiver, Sender } = ws as unknown as {
 export async function bridgeWebSocket(request: Request, guest: GuestSocket, ctx: DurableObjectState) {
   const reader = guest.readable.getReader();
   const writer = guest.writable.getWriter();
+  const handshakeTimeout = setTimeout(() => {
+    void guest.close().catch(() => {});
+  }, handshakeTimeoutMs);
   try {
     const url = new URL(request.url);
     const key = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
@@ -50,9 +57,10 @@ export async function bridgeWebSocket(request: Request, guest: GuestSocket, ctx:
     }
     const protocol = headers.get("sec-websocket-protocol");
     if (protocol && !protocols?.split(",").map((value) => value.trim()).includes(protocol)) throw new Error("Unexpected guest subprotocol");
+    clearTimeout(handshakeTimeout);
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    const receiver = new Receiver({ isServer: false, maxPayload: 16 * 1024 * 1024 });
+    const receiver = new Receiver({ isServer: false, maxPayload });
     const output = new Writable({
       write(chunk: Buffer, _encoding, callback) {
         writer.write(chunk).then(() => callback(), callback);
@@ -60,16 +68,19 @@ export async function bridgeWebSocket(request: Request, guest: GuestSocket, ctx:
     });
     const sender = new Sender(output, {});
     let closing = false;
+    let pendingBytes = 0;
     const finish = () => {
       if (closing) return;
       closing = true;
       try { server.close(1011, "Guest connection ended"); } catch { /* already closed */ }
       void reader.cancel().catch(() => {});
       void writer.abort().catch(() => {});
+      void guest.close().catch(() => {});
     };
     output.on("error", finish);
     receiver.on("error", finish);
     receiver.on("message", (data: Buffer, binary: boolean) => {
+      if (closing || (server.bufferedAmount > 0 && server.bufferedAmount + data.byteLength > maxQueuedBytes)) return finish();
       try { server.send(binary ? new Uint8Array(data) : data.toString()); } catch { finish(); }
     });
     receiver.on("ping", (data: Buffer) => sender.pong(data, true, (error) => { if (error) finish(); }));
@@ -78,8 +89,13 @@ export async function bridgeWebSocket(request: Request, guest: GuestSocket, ctx:
     });
     server.addEventListener("message", ({ data }) => {
       if (closing) return;
-      if (output.writableLength > 16 * 1024 * 1024) return finish();
-      sender.send(typeof data === "string" ? data : Buffer.from(data), { binary: typeof data !== "string", mask: true, fin: true, compress: false }, (error) => { if (error) finish(); });
+      const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+      if (size > maxPayload || pendingBytes > maxQueuedBytes || (pendingBytes > 0 && pendingBytes + size > maxQueuedBytes)) return finish();
+      pendingBytes += size;
+      sender.send(typeof data === "string" ? data : Buffer.from(data), { binary: typeof data !== "string", mask: true, fin: true, compress: false }, (error) => {
+        pendingBytes -= size;
+        if (error) finish();
+      });
     });
     server.addEventListener("error", finish);
     server.addEventListener("close", ({ code, reason }) => {
@@ -101,7 +117,9 @@ export async function bridgeWebSocket(request: Request, guest: GuestSocket, ctx:
     })().catch(() => finish()));
     return new Response(null, { status: 101, webSocket: client, headers: protocol ? { "sec-websocket-protocol": protocol } : {} });
   } catch (error) {
-    await Promise.allSettled([reader.cancel(), writer.abort()]);
+    await Promise.allSettled([reader.cancel(), writer.abort(), guest.close()]);
     throw error;
+  } finally {
+    clearTimeout(handshakeTimeout);
   }
 }

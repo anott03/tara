@@ -1,62 +1,160 @@
 import * as Effect from "effect/Effect";
-import { createKernel, type BlockDevice, type KernelHandle } from "unkernel/web";
+import { createKernel, type BlockDevice, type KernelHandle, type NetBackend, type NetDevice, type NetSpec } from "unkernel/web";
+import { DataDisk, MemoryDataDisk } from "./data-disk.ts";
+import { openGuestImage, type GuestAssets } from "./image-disk.ts";
+import { acquireKernelLease, KernelBusyError, type KernelLease } from "./kernel-lease.ts";
+import { createGuestNetwork, type GuestNetwork } from "./network.ts";
+import { generateCaCertificate } from "./network/ca.ts";
 
-const MiB = 1024 * 1024;
+export type { GuestAssets } from "./image-disk.ts";
+export type { GuestNetwork } from "./network.ts";
+
+export type GuestNetworkOption = GuestNetwork | NetDevice | NetBackend | NetSpec;
+
 const rex = "/mnt/rex/rex";
 const runMarker = "TARA_REX_PTY_OK";
-let guestActive = false;
 
-function imageDisk(bytes: Uint8Array): BlockDevice {
-  return {
-    size: bytes.byteLength,
-    readOnly: true,
-    flags: 1,
-    read(offset, views) {
-      for (const view of views) {
-        view.set(bytes.subarray(offset, offset + view.byteLength));
-        offset += view.byteLength;
-      }
-    },
-    write() {
-      throw new Error("Guest image is read-only");
-    },
-  };
+export const DEFAULT_MEMORY_MIB = 96;
+export const DEFAULT_SWAP_MIB = 128;
+
+export type GuestSwapMode = "zswap" | "zram" | "none";
+export type GuestSwap = GuestSwapMode | { mode: GuestSwapMode; mib?: number };
+
+/** Minimal Durable Object state surface used here; Node probes omit it. */
+export interface GuestRuntimeContext {
+  waitUntil?(promise: Promise<unknown>): void;
+  readonly storage?: DurableObjectStorage;
 }
 
-type GuestAssets = { getImage(name: string): Promise<Response> };
 export interface RemoteOptions {
   http: boolean;
   ssh?: { publicKey: string; hostKey?: string; saveHostKey(key: string): Promise<void> };
+  /** SQLite-backed DO storage: enables the durable kwdata disk and chunked image cache. */
+  storage?: DurableObjectStorage;
+  /** Optional DO context; supplies waitUntil and/or storage if not passed directly. */
+  context?: GuestRuntimeContext;
+  /** Optional network override; remote guests create a GuestNetwork by default. null disables it. */
+  net?: GuestNetworkOption | null;
+  /** Guest RAM in MiB (default 96). */
+  memoryMiB?: number;
+  /** Swap mode (default: 128 MiB zswap swapfile on /data). */
+  swap?: GuestSwap;
 }
 
-async function readImage(assets: GuestAssets, name: string) {
-  const response = await assets.getImage(name);
-  if (!response.ok) throw new Error(`Guest asset ${name} unavailable: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < 4096 || bytes.byteLength > 25 * MiB || bytes.byteLength % 512 !== 0) {
-    throw new Error(`Invalid guest disk size: ${name}`);
+export interface ProbeOptions {
+  /** Optional DO storage used for the chunked image cache (and persistent disk when persistentDisk is true). */
+  storage?: DurableObjectStorage;
+  context?: GuestRuntimeContext;
+  /** Probe stays offline unless a network is explicitly supplied. */
+  net?: GuestNetworkOption | null;
+  swap?: GuestSwap;
+  /** Use the DO's persistent data disk for the probe instead of an ephemeral in-memory one (default false). */
+  persistentDisk?: boolean;
+}
+
+interface BootOptions {
+  storage?: DurableObjectStorage;
+  persistentDisk: boolean;
+  ssh: boolean;
+  net?: GuestNetworkOption | null;
+  swap?: GuestSwap;
+}
+
+const networks = new WeakMap<KernelHandle, GuestNetwork>();
+
+function isGuestNetwork(network: GuestNetworkOption | null | undefined): network is GuestNetwork {
+  return !!network && typeof network === "object" && "pumpWhile" in network &&
+    typeof network.pumpWhile === "function" && "installCaCert" in network;
+}
+
+/** The network attached to a running remote guest, for worker stream/request pumping. */
+export function guestNetwork(vm: KernelHandle): GuestNetwork | undefined {
+  return networks.get(vm);
+}
+
+/** Run an operation on a guest while pumping its queued network jobs from the current request. */
+export function pumpGuest<T>(vm: KernelHandle, operation: Promise<T>): Promise<T> {
+  const network = networks.get(vm);
+  return network ? network.pumpWhile(operation) : operation;
+}
+
+function closeNetwork(network: GuestNetworkOption | null | undefined) {
+  if (isGuestNetwork(network)) {
+    try {
+      network.close();
+    } catch {
+      // Best effort cleanup on boot failure or guest exit.
+    }
   }
-  const superblock = new DataView(bytes.buffer, bytes.byteOffset + 1024);
-  if (superblock.getUint32(0, true) !== 0xe0f5e1e2) throw new Error(`Invalid EROFS magic: ${name}`);
-  if (superblock.getUint8(12) !== 12) {
-    throw new Error(`Unsupported EROFS block size ${2 ** superblock.getUint8(12)} in ${name}; rebuild with 4096-byte blocks`);
+}
+
+async function remoteNetwork(storage?: DurableObjectStorage) {
+  if (!storage) return createGuestNetwork();
+  // The guest trust bundle persists across boots. Keep its signing key in
+  // private host storage so subsequent boots reuse the same trust anchor.
+  let ca = await storage.get<{ keyPem: string; certPem: string }>("rex:network-ca");
+  if (!ca) {
+    const { keyPem, certPem } = await generateCaCertificate();
+    ca = { keyPem, certPem };
+    await storage.put("rex:network-ca", ca);
   }
-  return imageDisk(bytes);
+  return createGuestNetwork({ caKeyPem: ca.keyPem, caCertPem: ca.certPem });
+}
+
+function swapOptions(swap: GuestSwap | undefined): { zram?: boolean | number; zswap?: boolean | number } {
+  const config = typeof swap === "object" ? swap : { mode: swap ?? "zswap", mib: undefined as number | undefined };
+  if (config.mode === "none") return {};
+  if (config.mode === "zram") return { zram: config.mib ?? true };
+  // The data disk is always attached (persistent in a DO, in-memory in probes),
+  // so the base initramfs can create /data/swapfile and enable zswap.
+  const mib = config.mib ?? DEFAULT_SWAP_MIB;
+  return mib > 0 ? { zswap: mib } : {};
 }
 
 async function command(vm: KernelHandle, program: string, args: string[], user = "user", abort?: AbortSignal) {
-  const { stdout, stderr, exitCode, signal } = await vm.exec(program, args, { user, timeout: 12_000, signal: abort });
+  const { stdout, stderr, exitCode, signal } = await pumpGuest(vm, vm.exec(program, args, { user, timeout: 12_000, signal: abort }));
   if (exitCode !== 0) throw new Error(`${program} ${args.join(" ")} (${signal ?? exitCode}): ${stderr || stdout}`);
   return stdout.trim();
 }
 
-async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number, steps: Record<string, string>, setStage: (stage: string) => void, ssh = false) {
+async function bootGuest(
+  kernel: WebAssembly.Module,
+  assets: GuestAssets,
+  memoryMiB: number,
+  steps: Record<string, string>,
+  setStage: (stage: string) => void,
+  options: BootOptions,
+) {
   let vm: KernelHandle | undefined;
   try {
-    const [distro, rexDisk] = await Promise.all([readImage(assets, "alpine.erofs"), readImage(assets, "rex.erofs")]);
-    const disks = ssh ? [rexDisk, await readImage(assets, "ssh.erofs")] : [rexDisk];
+    setStage("load guest images");
+    // Open sequentially so a first DO seed streams one image at a time and
+    // never holds all ~32 MiB of guest images resident together.
+    const distro = await openGuestImage(assets, "alpine.erofs", { storage: options.storage });
+    const rexDisk = await openGuestImage(assets, "rex.erofs", { storage: options.storage });
+    const sshDisk = options.ssh ? await openGuestImage(assets, "ssh.erofs", { storage: options.storage }) : undefined;
+    setStage("open data disk");
+    const dataDisk = options.persistentDisk && options.storage?.sql
+      ? await DataDisk.open(options.storage, kernel)
+      : await MemoryDataDisk.open(kernel);
+    // Keep rex on /dev/wdb and ssh on /dev/wdc; init finds kwdata by label.
+    const disks: BlockDevice[] = [rexDisk, ...(sshDisk ? [sshDisk] : []), dataDisk];
     setStage("boot Alpine");
-    vm = await createKernel({ kernel, distro, disks, worker: false, cpus: 1, jit: false, memoryMiB, memoryFallbackMiB: [] });
+    vm = await createKernel({
+      kernel,
+      distro,
+      disks,
+      worker: false,
+      cpus: 1,
+      jit: false,
+      memoryMiB,
+      memoryFallbackMiB: [],
+      net: options.net ?? undefined,
+      ...swapOptions(options.swap),
+    });
+    if (isGuestNetwork(options.net)) {
+      networks.set(vm, options.net);
+    }
     steps.linux = await command(vm, "uname", ["-sm"], "user", AbortSignal.timeout(10_000));
     setStage("mount Rex disk");
     await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
@@ -83,13 +181,16 @@ async function bootGuest(kernel: WebAssembly.Module, assets: GuestAssets, memory
     }
     return vm;
   } catch (error) {
-    await vm?.stop();
+    if (vm) {
+      networks.delete(vm);
+      await vm.stop();
+    }
     throw error;
   }
 }
 
 async function writeGuestFile(vm: KernelHandle, path: string, data: string) {
-  const result = await vm.exec("/bin/sh", ["-c", 'umask 077; cat > "$1"', "sh", path], { user: "root", input: data });
+  const result = await pumpGuest(vm, vm.exec("/bin/sh", ["-c", 'umask 077; cat > "$1"', "sh", path], { user: "root", input: data }));
   if (result.exitCode !== 0) throw new Error(`Writing ${path}: ${result.stderr}`);
 }
 
@@ -110,8 +211,15 @@ async function startSsh(vm: KernelHandle, ssh: NonNullable<RemoteOptions["ssh"]>
   if (ssh.hostKey) {
     await writeGuestFile(vm, hostKeyPath, ssh.hostKey);
   } else {
-    await command(vm, "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", hostKeyPath], "root");
-    await ssh.saveHostKey(await command(vm, "cat", [hostKeyPath], "root") + "\n");
+    // Keep a key already in the persistent root overlay; otherwise generate.
+    const existing = await pumpGuest(vm, vm.exec("/bin/sh", ["-c", 'if [ -s "$1" ]; then cat "$1"; fi', "sh", hostKeyPath], { user: "root" }));
+    let key = existing.exitCode === 0 ? existing.stdout.trim() : "";
+    if (!key) {
+      await command(vm, "rm", ["-f", hostKeyPath, `${hostKeyPath}.pub`], "root");
+      await command(vm, "/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", hostKeyPath], "root");
+      key = await command(vm, "cat", [hostKeyPath], "root");
+    }
+    await ssh.saveHostKey(key + "\n");
   }
   await writeGuestFile(vm, "/etc/ssh/authorized_keys", ssh.publicKey.trim() + "\n");
   await command(vm, "chmod", ["644", "/etc/ssh/authorized_keys"], "root");
@@ -131,43 +239,99 @@ async function startSsh(vm: KernelHandle, ssh: NonNullable<RemoteOptions["ssh"]>
   await command(vm, "/usr/sbin/sshd", ["-f", "/etc/ssh/sshd_config", "-E", "/var/log/sshd.log"], "root");
 }
 
+function releaseOnExit(vm: KernelHandle, lease: KernelLease) {
+  void vm.exited.then(() => lease.release(), () => lease.release());
+}
+
 export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets, options: RemoteOptions) {
   return Effect.tryPromise(async () => {
-    if (guestActive) throw new Error("Guest already running in this isolate");
-    guestActive = true;
+    const lease = await acquireKernelLease({ timeoutMs: 8_000 });
     let vm: KernelHandle | undefined;
+    let network: GuestNetworkOption | null | undefined;
+    let networkClosed = false;
+    const close = () => {
+      if (networkClosed) {
+        return;
+      }
+      networkClosed = true;
+      closeNetwork(network);
+    };
     try {
+      const storage = options.storage ?? options.context?.storage;
       // A cold local workerd guest occasionally never starts kwtty. Retry
       // only before Rex has accepted any sessions, as Computerplease does.
       for (let attempt = 0; ; attempt++) {
+        network = options.net === undefined ? await remoteNetwork(storage) : options.net;
+        networkClosed = false;
         try {
-          vm = await bootGuest(kernel, assets, 96, {}, () => {}, !!options.ssh);
+          vm = await bootGuest(kernel, assets, options.memoryMiB ?? DEFAULT_MEMORY_MIB, {}, () => {}, {
+            storage,
+            persistentDisk: true,
+            ssh: !!options.ssh,
+            net: network,
+            swap: options.swap,
+          });
           break;
         } catch (error) {
-          if (attempt >= 1 || !["ABORTED", "ETIMEDOUT"].includes(String((error as { code?: string })?.code))) throw error;
+          close();
+          const retryable = attempt < 1 && options.net === undefined &&
+            ["ABORTED", "ETIMEDOUT"].includes(String((error as { code?: string })?.code));
+          if (!retryable) throw error;
         }
+      }
+      // createKernel owns the network on exit, but close explicitly on our
+      // error paths and delete the lookup entry when the kernel exits.
+      const cleanup = () => {
+        if (vm) {
+          networks.delete(vm);
+        }
+        close();
+      };
+      vm.exited.then(cleanup, cleanup);
+      if (isGuestNetwork(network)) {
+        await pumpGuest(vm, network.installCaCert(vm));
       }
       if (options.ssh) await startSsh(vm, options.ssh);
       await command(vm, rex, ["server", "start", ...(options.http ? ["--extra-listen", "http://127.0.0.1:7297", "--allow-anonymous"] : [])]);
-      void vm.exited.then(() => { guestActive = false; });
+      releaseOnExit(vm, lease);
       return vm;
     } catch (error) {
-      try { await vm?.stop(); } finally { guestActive = false; }
+      try {
+        if (vm) {
+          networks.delete(vm);
+          await vm.stop();
+        }
+        close();
+      } finally {
+        lease.release();
+      }
       throw error;
     }
   });
 }
 
-export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number) {
+export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memoryMiB: number, options: ProbeOptions = {}) {
   return Effect.tryPromise(async () => {
-    if (guestActive) return { ok: false, busy: true } as const;
-    guestActive = true;
+    let lease: KernelLease;
+    try {
+      lease = await acquireKernelLease({ timeoutMs: 0 });
+    } catch (error) {
+      if (error instanceof KernelBusyError) return { ok: false, busy: true } as const;
+      throw error;
+    }
     const startedAt = Date.now();
     const steps: Record<string, string> = {};
     let vm: KernelHandle | undefined;
     let stage = "load guest images";
     try {
-      vm = await bootGuest(kernel, assets, memoryMiB, steps, (value) => { stage = value; });
+      const storage = options.storage ?? options.context?.storage;
+      vm = await bootGuest(kernel, assets, memoryMiB, steps, (value) => { stage = value; }, {
+        storage,
+        persistentDisk: options.persistentDisk ?? false,
+        ssh: false,
+        net: options.net ?? null,
+        swap: options.swap,
+      });
       stage = "run Rex binary";
       steps.version = await command(vm, rex, ["version"]);
       stage = "start and query Rex server";
@@ -193,7 +357,7 @@ export function probeRex(kernel: WebAssembly.Module, assets: GuestAssets, memory
       try {
         await vm?.stop();
       } finally {
-        guestActive = false;
+        lease.release();
       }
     }
   });

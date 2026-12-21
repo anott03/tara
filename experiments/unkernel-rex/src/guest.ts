@@ -39,10 +39,12 @@ export interface RemoteOptions {
   context?: GuestRuntimeContext;
   /** Optional network override; remote guests create a GuestNetwork by default. null disables it. */
   net?: GuestNetworkOption | null;
-  /** Guest RAM in MiB (default 96). */
+  /** Guest RAM in MiB (default DEFAULT_MEMORY_MIB). */
   memoryMiB?: number;
   /** Swap mode (default: 128 MiB zswap swapfile on /data). */
   swap?: GuestSwap;
+  /** Raw TCP probe before the fetch bridge for Cloudflare IPs; 0 always bridges, as hosted Workers must. */
+  cloudflareRawProbeMs?: number;
 }
 
 export interface ProbeOptions {
@@ -92,8 +94,8 @@ function closeNetwork(network: GuestNetworkOption | null | undefined) {
   }
 }
 
-async function remoteNetwork(storage?: DurableObjectStorage) {
-  if (!storage) return createGuestNetwork();
+async function remoteNetwork(storage?: DurableObjectStorage, cloudflareRawProbeMs?: number) {
+  if (!storage) return createGuestNetwork({ cloudflareRawProbeMs });
   // The guest trust bundle persists across boots. Keep its signing key in
   // private host storage so subsequent boots reuse the same trust anchor.
   let ca = await storage.get<{ keyPem: string; certPem: string }>("rex:network-ca");
@@ -102,7 +104,7 @@ async function remoteNetwork(storage?: DurableObjectStorage) {
     ca = { keyPem, certPem };
     await storage.put("rex:network-ca", ca);
   }
-  return createGuestNetwork({ caKeyPem: ca.keyPem, caCertPem: ca.certPem });
+  return createGuestNetwork({ caKeyPem: ca.keyPem, caCertPem: ca.certPem, cloudflareRawProbeMs });
 }
 
 function swapOptions(swap: GuestSwap | undefined): { zram?: boolean | number; zswap?: boolean | number } {
@@ -269,7 +271,7 @@ export function startRemoteRex(kernel: WebAssembly.Module, assets: GuestAssets, 
       // A cold local workerd guest occasionally never starts kwtty. Retry
       // only before Rex has accepted any sessions, as Computerplease does.
       for (let attempt = 0; ; attempt++) {
-        network = options.net === undefined ? await remoteNetwork(storage) : options.net;
+        network = options.net === undefined ? await remoteNetwork(storage, options.cloudflareRawProbeMs) : options.net;
         networkClosed = false;
         try {
           vm = await bootGuest(kernel, assets, options.memoryMiB ?? DEFAULT_MEMORY_MIB, {}, () => {}, {

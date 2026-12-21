@@ -43,22 +43,40 @@ export class HostPump {
     return this.wait().promise;
   }
 
+  /**
+   * Run queued jobs in the calling live request until none are queued or
+   * running. Jobs run concurrently: each connection orders its own work (the
+   * TLS server chains its records, the HTTP bridge has a processing guard),
+   * so one connection waiting on the guest, such as a paused download, must
+   * not stall every other connection's DNS, connects and TLS.
+   */
   async pump(): Promise<void> {
-    // Serialize jobs: TLS record encryption must stay single-file so sequence
-    // numbers never race on a connection.
     if (this.#pumping) {
       return this.#pumping;
     }
     this.#pumping = (async () => {
+      const running = new Set<Promise<void>>();
       try {
-        while (this.#jobs.length) {
-          const jobs = this.#jobs.splice(0);
-          for (const job of jobs) {
-            try {
-              await job();
-            } catch (error) {
-              this.#log(`[network] host job failed: ${error instanceof Error ? error.message : String(error)}`);
+        for (;;) {
+          for (const job of this.#jobs.splice(0)) {
+            const run: Promise<void> = job()
+              .catch((error: unknown) => {
+                this.#log(`[network] host job failed: ${error instanceof Error ? error.message : String(error)}`);
+              })
+              .finally(() => running.delete(run));
+            running.add(run);
+          }
+          if (!running.size) {
+            if (!this.#jobs.length) {
+              return;
             }
+            continue;
+          }
+          const queued = this.wait();
+          try {
+            await Promise.race([...running, queued.promise]);
+          } finally {
+            queued.cancel();
           }
         }
       } finally {

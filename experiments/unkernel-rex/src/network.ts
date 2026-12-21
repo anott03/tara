@@ -23,7 +23,7 @@ import type { KernelHandle, NetBackend, NetConnection, NetConnectionEvents } fro
 import { createCertificateIssuer, generateCaCertificate } from "./network/ca.ts";
 import type { CertificateIssuer } from "./network/ca.ts";
 import { HostPump } from "./network/host-pump.ts";
-import { cfHttpConnection } from "./network/http-bridge.ts";
+import { cfHttpConnection, egressStats } from "./network/http-bridge.ts";
 import { containsControlOrWhitespace, isCloudflareIp, isPublicIPv4, parseIPv4 } from "./network/ip.ts";
 
 const DEFAULT_ALLOWED_PORTS = [80, 443] as const;
@@ -418,6 +418,16 @@ function deferredConnect(
   return connection;
 }
 
+function connectRaw(base: NetBackend, address: { host: string; port: number }, events: NetConnectionEvents) {
+  egressStats.rawConnections++;
+  return base.connect(address, events);
+}
+
+/** Egress counters for /remote/diagnostics. */
+export function guestEgressStats() {
+  return { ...egressStats };
+}
+
 function createGuestBackend(opts: {
   base: NetBackend;
   io: HostPump;
@@ -468,7 +478,7 @@ function createGuestBackend(opts: {
               fetchTimeoutMs: opts.fetchTimeoutMs,
               maxRequestBodyBytes: opts.maxRequestBodyBytes,
             })
-          : base.connect(address, innerEvents),
+          : connectRaw(base, address, innerEvents),
         () => {
           if (holder.connection) {
             active.delete(holder.connection);

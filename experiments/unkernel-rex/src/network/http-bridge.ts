@@ -183,6 +183,16 @@ function parseHead(head: string): Omit<HttpReq, "body"> | { error: number } {
   return { method, path, headers, close, host };
 }
 
+/** Egress counters for diagnostics. */
+export const egressStats = {
+  rawConnections: 0,
+  bridgedConnections: 0,
+  bridgedRequests: 0,
+  bridgedResponseBytes: 0,
+  /** Times the guest's TCP stack asked the bridge to stop sending (its send queue was full). */
+  bridgePauses: 0,
+};
+
 export interface CfHttpBridgeOptions {
   tls: boolean;
   fallbackHost?: string;
@@ -207,10 +217,27 @@ export function cfHttpConnection(events: NetConnectionEvents, opts: CfHttpBridge
   const queue: Array<Uint8Array> = [];
   let processing = false;
   let sni = "";
+  // Backpressure: the guest's TCP stack pauses us once its send queue is
+  // full. Stop reading the fetch body until it resumes; otherwise a download
+  // faster than the guest can absorb accumulates in isolate memory.
+  let paused = false;
+  let wakeWriters: Array<() => void> = [];
+  const wake = () => {
+    const writers = wakeWriters;
+    wakeWriters = [];
+    for (const writer of writers) {writer();}
+  };
+  const whenWritable = async () => {
+    while (paused && !closed) {
+      await new Promise<void>((resolve) => { wakeWriters.push(resolve); });
+    }
+  };
+  egressStats.bridgedConnections++;
 
   const fail = (error: Error | null) => {
     if (closed) {return;}
     closed = true;
+    wake();
     tls?.destroy();
     if (!error) {events.onEnd();}
     events.onClose(error);
@@ -262,6 +289,7 @@ export function cfHttpConnection(events: NetConnectionEvents, opts: CfHttpBridge
     }
     const label = describeReq(req.method, host, path);
     const started = Date.now();
+    egressStats.bridgedRequests++;
     const requestBody = req.method === "GET" || req.method === "HEAD" ? undefined : copyBytes(req.body);
     let res: Response;
     try {
@@ -312,6 +340,7 @@ export function cfHttpConnection(events: NetConnectionEvents, opts: CfHttpBridge
       const reader: ReadableStreamDefaultReader<unknown> = res.body.getReader();
       try {
         for (;;) {
+          await whenWritable();
           if (closed) { await reader.cancel().catch(() => undefined); return; }
           const next = await reader.read();
           if (next.done) {break;}
@@ -321,6 +350,7 @@ export function cfHttpConnection(events: NetConnectionEvents, opts: CfHttpBridge
           }
           const value = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
           if (!value.length) {continue;}
+          egressStats.bridgedResponseBytes += value.length;
           await append(`${value.length.toString(16)}\r\n`);
           await append(value);
           await append("\r\n");
@@ -476,10 +506,17 @@ export function cfHttpConnection(events: NetConnectionEvents, opts: CfHttpBridge
     destroy() {
       if (closed) {return;}
       closed = true;
+      wake();
       tls?.destroy();
     },
-    pause() {},
-    resume() {},
+    pause() {
+      if (!paused) {egressStats.bridgePauses++;}
+      paused = true;
+    },
+    resume() {
+      paused = false;
+      wake();
+    },
     buffered: 0,
   };
 }

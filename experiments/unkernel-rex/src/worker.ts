@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
 import kernel from "unkernel/unkernel.wasm";
 import { DEFAULT_MEMORY_MIB, guestNetwork, probeRex, pumpGuest, startRemoteRex } from "./guest.ts";
+import { guestEgressStats } from "./network.ts";
 import {
   closeQuietly,
   formatError,
@@ -37,6 +38,8 @@ interface Env {
   REX_GUEST_MEMORY_MIB?: string | number;
   /** Local testing only: freeze the host clock between event-loop turns like hosted Workers. */
   REX_SIMULATE_FROZEN_CLOCK?: string;
+  /** Local testing only: send Cloudflare destinations through the fetch bridge, as hosted Workers must. */
+  REX_SIMULATE_HOSTED_EGRESS?: string;
   REX_SSH_DRAIN_TIMEOUT_MS?: string | number;
 }
 
@@ -146,6 +149,8 @@ export class RexMachine extends DurableObject<Env> {
         if (dataDiskStats.errors > this.reportedDiskErrors) {
           this.reportedDiskErrors = dataDiskStats.errors;
           console.error("Guest data disk error", { errors: dataDiskStats.errors, lastError: dataDiskStats.lastError });
+          // Persisted, so the reason survives the isolate reset that often follows.
+          await this.lifecycle.notePlatformError(`data disk: ${dataDiskStats.lastError}`).catch(() => {});
         }
         if (result.exitCode !== 0) {
           throw new Error(`heartbeat exit ${result.exitCode}: ${result.stderr || result.stdout}`);
@@ -254,6 +259,7 @@ export class RexMachine extends DurableObject<Env> {
         saveHostKey: (key: string) => this.ctx.storage.put("sshHostKey", key),
       } : undefined,
       memoryMiB: envNumber(this.env.REX_GUEST_MEMORY_MIB, DEFAULT_MEMORY_MIB),
+      ...(this.env.REX_SIMULATE_HOSTED_EGRESS === "1" ? { cloudflareRawProbeMs: 0 } : null),
       // The guest module may persist its writable disk/lease in DO storage.
       storage: this.ctx.storage,
       context: this.ctx,
@@ -411,6 +417,7 @@ export class RexMachine extends DurableObject<Env> {
         guestClock: guestClockStats(),
         disk: dataDiskStats,
         jit: this.lifecycle.currentVm()?.stats().jit,
+        egress: guestEgressStats(),
       },
     };
     if (!lifecycle.running) return Response.json({ ...base, running: false });

@@ -22,6 +22,8 @@ export interface LocalWorkerdOptions {
   simulateFrozenClock?: boolean;
   /** Guest RAM in MiB (REX_GUEST_MEMORY_MIB). */
   guestMemoryMiB?: number;
+  /** Send Cloudflare destinations through the fetch bridge, as hosted Workers must. */
+  simulateHostedEgress?: boolean;
 }
 
 export interface LocalWorkerd {
@@ -112,6 +114,7 @@ async function writeConfig(options: {
   preventEviction?: boolean;
   simulateFrozenClock?: boolean;
   guestMemoryMiB?: number;
+  simulateHostedEgress?: boolean;
 }) {
   const files = await walkFiles(options.bundleDir);
   files.sort((a, b) => (a === "worker.js" ? -1 : b === "worker.js" ? 1 : a.localeCompare(b)));
@@ -137,7 +140,8 @@ const config :Workerd.Config = (
         (name = "REX_SSH_PUBLIC_KEY", text = ${JSON.stringify(options.publicKey)}),
         (name = "REX_PROBE_TOKEN", text = ${JSON.stringify(probeToken)})${options.simulateFrozenClock ? `,
         (name = "REX_SIMULATE_FROZEN_CLOCK", text = "1")` : ""}${options.guestMemoryMiB ? `,
-        (name = "REX_GUEST_MEMORY_MIB", text = "${options.guestMemoryMiB}")` : ""}
+        (name = "REX_GUEST_MEMORY_MIB", text = "${options.guestMemoryMiB}")` : ""}${options.simulateHostedEgress ? `,
+        (name = "REX_SIMULATE_HOSTED_EGRESS", text = "1")` : ""}
       ],
       durableObjectNamespaces = [
         (className = "RexMachine", uniqueKey = "tara-verify-local", enableSql = true${preventEviction})
@@ -209,6 +213,7 @@ export async function startLocalWorkerd(options: LocalWorkerdOptions = {}): Prom
     preventEviction: options.preventEviction,
     simulateFrozenClock: options.simulateFrozenClock,
     guestMemoryMiB: options.guestMemoryMiB,
+    simulateHostedEgress: options.simulateHostedEgress,
   });
 
   const logStream = createWriteStream(logPath, { flags: "w" });

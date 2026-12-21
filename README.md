@@ -116,6 +116,8 @@ Hosted Workers freeze `performance.now()` while JavaScript runs; it advances onl
 
 The Durable Object isolate is limited to 128 MB, and the guest's RAM is one fixed allocation inside it. At 96 MiB, installing software reset the isolate ("exceeded its memory limit"), so the guest now defaults to 64 MiB (`REX_GUEST_MEMORY_MIB`, 48–112) and relies on the SQLite-backed swapfile. The guest also keeps `vm.min_free_kbytes` at 4096: without that reserve, EROFS fails to decompress lz4 pages under memory pressure and programs on `/mnt/rex` die with SIGBUS. `/remote/diagnostics` reports each guest generation's end (`history`) and platform errors such as isolate resets (`platformErrors`), which persist across resets.
 
+Hosted Workers cannot open raw TCP to Cloudflare IPs, so Cloudflare-hosted destinations (including registry.npmjs.org) always use the fetch bridge. The bridge honors the guest TCP stack's backpressure: it stops reading a response body while the guest's send queue is full, instead of buffering the download in isolate memory. Bridged connections run concurrently, so a paused download does not stall other guest connections. `host.egress` in diagnostics counts raw and bridged connections, bridged bytes and pauses. Pass `simulateHostedEgress` to `scripts/local-workerd.ts`'s `startLocalWorkerd()` to force the bridge locally.
+
 `REX_ALARM_INTERVAL_MS` defaults to `15000` and controls the maintenance alarm. `REX_SSH_IDLE_TIMEOUT_MS` defaults to `900000`; `REX_SSH_MAX_LIFETIME_MS` defaults to `0` (no fixed connection lifetime). These are application policies; hosted platform resets and limits can still interrupt running processes.
 
 #### Observability and linting

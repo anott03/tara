@@ -57,6 +57,9 @@ export default Stack(
     if ((spectrumZoneId || spectrumHostname) && (!spectrumZoneId || !spectrumHostname || !sshPublicKey)) {
       throw new Error("Spectrum requires REX_SPECTRUM_ZONE_ID, REX_SPECTRUM_HOSTNAME and REX_SSH_PUBLIC_KEY");
     }
+    if (spectrumZoneId && !/^[a-f0-9]{32}$/i.test(spectrumZoneId)) {
+      throw new Error("REX_SPECTRUM_ZONE_ID must be the 32-character hexadecimal Zone ID from the Cloudflare dashboard (not the Account ID or a placeholder)");
+    }
     if (Redacted.value(remoteToken) && !/^[A-Za-z0-9_-]{32,128}$/.test(Redacted.value(remoteToken))) {
       throw new Error("REX_REMOTE_TOKEN must be 32–128 URL-safe characters");
     }

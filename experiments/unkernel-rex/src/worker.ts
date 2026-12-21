@@ -224,6 +224,7 @@ export class RexMachine extends DurableObject<Env> {
   async ssh(socket: Socket, assets: GuestAssets) {
     if (!this.env.REX_SSH_PUBLIC_KEY) throw new Error("SSH disabled");
     if (this.sshConnections >= maxSshConnections) {
+      console.warn("SSH connection rejected: connection limit", { active: this.sshConnections });
       await closeQuietly(() => socket.close());
       return;
     }
@@ -409,8 +410,12 @@ export class RexMachine extends DurableObject<Env> {
 export default {
   async connect(socket: Socket, env: Env) {
     try {
-      if (!env.REX_SSH_PUBLIC_KEY) return;
-      await socket.opened;
+      if (!env.REX_SSH_PUBLIC_KEY) {
+        console.warn("SSH connection rejected: REX_SSH_PUBLIC_KEY is not configured");
+        return;
+      }
+      const info = await socket.opened;
+      console.log("SSH connection accepted", { remoteAddress: info.remoteAddress });
       await env.MACHINE.getByName("rex-probe").ssh(socket, new GuestAssetSource(env.ASSETS));
     } catch (error) {
       if (!isAbortError(error)) console.error("SSH connection", formatError(error));

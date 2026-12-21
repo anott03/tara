@@ -5,7 +5,11 @@ const pageSize = 4096;
 const zeroPage = new Uint8Array(pageSize);
 
 // Counters for diagnostics; reset never, cheap to log.
-export const dataDiskStats = { reads: 0, writes: 0, zeroes: 0, flushes: 0, pagesRead: 0, pagesWritten: 0 };
+export const dataDiskStats = {
+  reads: 0, writes: 0, zeroes: 0, flushes: 0, pagesRead: 0, pagesWritten: 0,
+  // Synchronous SQLite time on the Durable Object thread.
+  sqlTransactions: 0, sqlReadMs: 0, sqlWriteMs: 0, maxSqlWriteMs: 0,
+};
 
 interface PageStore {
   readonly size: number;
@@ -124,17 +128,24 @@ class SqlPageStore implements PageStore {
   }
 
   read(page: number): Uint8Array {
+    const started = performance.now();
     const [row] = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM guest_disk_pages WHERE page = ?", page).toArray();
+    dataDiskStats.sqlReadMs += performance.now() - started;
     return row ? new Uint8Array(row.data) : zeroPage;
   }
 
   write(updates: ReadonlyArray<[page: number, data: Uint8Array | null]>) {
+    const started = performance.now();
     this.storage.transactionSync(() => {
       for (const [page, data] of updates) {
         if (data) {this.sql.exec("INSERT OR REPLACE INTO guest_disk_pages (page, data) VALUES (?, ?)", page, data);}
         else {this.sql.exec("DELETE FROM guest_disk_pages WHERE page = ?", page);}
       }
     });
+    const elapsed = performance.now() - started;
+    dataDiskStats.sqlTransactions++;
+    dataDiskStats.sqlWriteMs += elapsed;
+    dataDiskStats.maxSqlWriteMs = Math.max(dataDiskStats.maxSqlWriteMs, elapsed);
   }
 
   clear(from: number, to: number) {

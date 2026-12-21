@@ -13,6 +13,7 @@ import {
   raceAbort,
   withTimeout,
 } from "./lifecycle.ts";
+import { dataDiskStats } from "./data-disk.ts";
 import { runTelemetry } from "./telemetry.ts";
 import { bridgeWebSocket } from "./websocket.ts";
 import type { GuestSocket, KernelHandle } from "unkernel/web";
@@ -61,7 +62,43 @@ class GuestAssetSource extends RpcTarget {
   }
 }
 
+/**
+ * Measures how late a 250 ms timer fires. Every incoming request waits for the
+ * Durable Object thread, so sustained lag here means the guest is starving
+ * new SSH connections and RPCs.
+ */
+class EventLoopLag {
+  private readonly windows: number[] = [];
+  private currentMaxMs = 0;
+  private windowStart = 0;
+  private timer: ReturnType<typeof setInterval> | undefined;
+
+  start() {
+    if (this.timer) return;
+    const intervalMs = 250;
+    let expected = Date.now() + intervalMs;
+    this.windowStart = Date.now();
+    this.timer = setInterval(() => {
+      const now = Date.now();
+      this.currentMaxMs = Math.max(this.currentMaxMs, now - expected);
+      expected = now + intervalMs;
+      if (now - this.windowStart >= 10_000) {
+        this.windows.push(this.currentMaxMs);
+        if (this.windows.length > 18) this.windows.shift();
+        this.currentMaxMs = 0;
+        this.windowStart = now;
+      }
+    }, intervalMs);
+  }
+
+  /** Max lag in the current window and in each of the last 18 ten-second windows (oldest first). */
+  snapshot() {
+    return { currentMaxMs: this.currentMaxMs, per10sMaxMs: [...this.windows] };
+  }
+}
+
 export class RexMachine extends DurableObject<Env> {
+  private readonly eventLoopLag = new EventLoopLag();
   private readonly lifecycle: GuestLifecycle<GuestAssets>;
   private sshConnections = 0;
   private sshSequence = 0;
@@ -221,6 +258,7 @@ export class RexMachine extends DurableObject<Env> {
       ),
     );
     this.ensureNetworkKeeper(vm);
+    this.eventLoopLag.start();
     return vm;
   }
 
@@ -356,6 +394,7 @@ export class RexMachine extends DurableObject<Env> {
       sshConnections: this.sshConnections,
       maxSshConnections,
       sshEvents: this.sshEvents,
+      host: { eventLoopLag: this.eventLoopLag.snapshot(), disk: dataDiskStats },
     };
     if (!lifecycle.running) return Response.json({ ...base, running: false });
     const vm = this.lifecycle.currentVm();

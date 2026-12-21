@@ -114,6 +114,8 @@ The guest continues running after an SSH or Rex client disconnects. A Durable Ob
 
 Hosted Workers freeze `performance.now()` while JavaScript runs; it advances only across I/O. unkernel drives guest timer interrupts, preemption and its yield to the host event loop from that clock, so a CPU-bound guest process would hold the Durable Object thread until Cloudflare resets it ("Durable Object is overloaded" / "exceeded its CPU time limit"). `src/workerd-clock.ts` advances a calibrated monotonic clock on each read while the host clock is frozen. Local workerd does not freeze time; pass `--simulate-frozen-clock` to `scripts/verify-ssh.ts --local` (or `scripts/local-workerd.ts`) to reproduce hosted scheduling. Without the fix, that mode reproduces the hosted hang; with it, all checks pass.
 
+The Durable Object isolate is limited to 128 MB, and the guest's RAM is one fixed allocation inside it. At 96 MiB, installing software reset the isolate ("exceeded its memory limit"), so the guest now defaults to 64 MiB (`REX_GUEST_MEMORY_MIB`, 48–112) and relies on the SQLite-backed swapfile. The guest also keeps `vm.min_free_kbytes` at 4096: without that reserve, EROFS fails to decompress lz4 pages under memory pressure and programs on `/mnt/rex` die with SIGBUS. `/remote/diagnostics` reports each guest generation's end (`history`) and platform errors such as isolate resets (`platformErrors`), which persist across resets.
+
 `REX_ALARM_INTERVAL_MS` defaults to `15000` and controls the maintenance alarm. `REX_SSH_IDLE_TIMEOUT_MS` defaults to `900000`; `REX_SSH_MAX_LIFETIME_MS` defaults to `0` (no fixed connection lifetime). These are application policies; hosted platform resets and limits can still interrupt running processes.
 
 #### Observability and linting

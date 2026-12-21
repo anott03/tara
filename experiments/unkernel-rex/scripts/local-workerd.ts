@@ -20,6 +20,8 @@ export interface LocalWorkerdOptions {
   preventEviction?: boolean;
   /** Freeze the host clock between event-loop turns, as hosted Workers do. */
   simulateFrozenClock?: boolean;
+  /** Guest RAM in MiB (REX_GUEST_MEMORY_MIB). */
+  guestMemoryMiB?: number;
 }
 
 export interface LocalWorkerd {
@@ -109,6 +111,7 @@ async function writeConfig(options: {
   storageDir?: string;
   preventEviction?: boolean;
   simulateFrozenClock?: boolean;
+  guestMemoryMiB?: number;
 }) {
   const files = await walkFiles(options.bundleDir);
   files.sort((a, b) => (a === "worker.js" ? -1 : b === "worker.js" ? 1 : a.localeCompare(b)));
@@ -133,7 +136,8 @@ const config :Workerd.Config = (
         (name = "ASSETS", service = "assets"),
         (name = "REX_SSH_PUBLIC_KEY", text = ${JSON.stringify(options.publicKey)}),
         (name = "REX_PROBE_TOKEN", text = ${JSON.stringify(probeToken)})${options.simulateFrozenClock ? `,
-        (name = "REX_SIMULATE_FROZEN_CLOCK", text = "1")` : ""}
+        (name = "REX_SIMULATE_FROZEN_CLOCK", text = "1")` : ""}${options.guestMemoryMiB ? `,
+        (name = "REX_GUEST_MEMORY_MIB", text = "${options.guestMemoryMiB}")` : ""}
       ],
       durableObjectNamespaces = [
         (className = "RexMachine", uniqueKey = "tara-verify-local", enableSql = true${preventEviction})
@@ -204,6 +208,7 @@ export async function startLocalWorkerd(options: LocalWorkerdOptions = {}): Prom
     bundleDir, sshPort, httpPort, publicKey, storageDir,
     preventEviction: options.preventEviction,
     simulateFrozenClock: options.simulateFrozenClock,
+    guestMemoryMiB: options.guestMemoryMiB,
   });
 
   const logStream = createWriteStream(logPath, { flags: "w" });

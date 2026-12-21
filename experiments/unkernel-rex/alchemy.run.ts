@@ -45,6 +45,10 @@ export default Stack(
     const sshMaxLifetime = yield* Config.Int("REX_SSH_MAX_LIFETIME_MS").pipe(Config.withDefault(0));
     const sshIdleTimeout = yield* Config.Int("REX_SSH_IDLE_TIMEOUT_MS").pipe(Config.withDefault(15 * 60_000));
     const heartbeatInterval = yield* Config.Int("REX_ALARM_INTERVAL_MS").pipe(Config.withDefault(15_000));
+    const guestMemory = yield* Config.Int("REX_GUEST_MEMORY_MIB").pipe(Config.withDefault(64));
+    if (guestMemory < 48 || guestMemory > 112) {
+      throw new Error("REX_GUEST_MEMORY_MIB must be between 48 and 112 (the Durable Object isolate limit is 128 MB)");
+    }
     if (sshMaxLifetime < 0 || sshIdleTimeout <= 0 || heartbeatInterval < 5000 || heartbeatInterval > 60_000) {
       throw new Error("Invalid Rex connection timeout or alarm interval");
     }
@@ -148,6 +152,7 @@ export default Stack(
         REX_SSH_MAX_LIFETIME_MS: String(sshMaxLifetime),
         REX_SSH_IDLE_TIMEOUT_MS: String(sshIdleTimeout),
         REX_ALARM_INTERVAL_MS: String(heartbeatInterval),
+        REX_GUEST_MEMORY_MIB: String(guestMemory),
       },
     });
     const spectrum = spectrumZoneId && spectrumHostname

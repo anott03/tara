@@ -35,6 +35,7 @@ interface Options {
   storageDir?: string;
   preventEviction: boolean;
   simulateFrozenClock: boolean;
+  guestMemoryMiB?: number;
   rexBin?: string;
 }
 interface RunResult {
@@ -96,7 +97,8 @@ Native Rex-over-SSH reliability checks.
   --http-port N               Local workerd HTTP port (default 12723)
   --storage-dir DIR           Local workerd durable-object localDisk directory
   --prevent-eviction          Set workerd DO preventEviction=true locally
-  --simulate-frozen-clock     Freeze the local host clock between event-loop turns, as hosted Workers do`;
+  --simulate-frozen-clock     Freeze the local host clock between event-loop turns, as hosted Workers do
+  --guest-memory-mib N        Local guest RAM in MiB (REX_GUEST_MEMORY_MIB)`;
 
 function parseNumber(flag: string, value: string) {
   const number = Number(value);
@@ -127,6 +129,7 @@ function parseArgs(argv: string[]): Options {
       case "--skip-disk": options.skipDisk = true; break;
       case "--prevent-eviction": options.preventEviction = true; break;
       case "--simulate-frozen-clock": options.simulateFrozenClock = true; break;
+      case "--guest-memory-mib": options.guestMemoryMiB = parseNumber(arg, value()); break;
       case "--ssh-url": options.sshUrl = value(); break;
       case "--management-url": options.managementUrl = value(); break;
       case "--probe-token": options.probeToken = value(); break;
@@ -324,7 +327,7 @@ async function main() {
   const stateDir = resolve(options.stateDir ?? join(experimentRoot, ".artifacts/verify-ssh", runId));
   for (const dir of ["bin", "home", "state", "config", "cache", "data"]) await mkdir(join(stateDir, dir), { recursive: true });
   const local: LocalWorkerd | undefined = options.local
-    ? await startLocalWorkerd({ sshPort: options.sshPort, httpPort: options.httpPort, storageDir: options.storageDir, preventEviction: options.preventEviction, simulateFrozenClock: options.simulateFrozenClock })
+    ? await startLocalWorkerd({ sshPort: options.sshPort, httpPort: options.httpPort, storageDir: options.storageDir, preventEviction: options.preventEviction, simulateFrozenClock: options.simulateFrozenClock, guestMemoryMiB: options.guestMemoryMiB })
     : undefined;
   const sshUrl = options.local ? local!.sshUrl : options.sshUrl!;
   const managementUrl = options.local ? local!.httpUrl : options.managementUrl;

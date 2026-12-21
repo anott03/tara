@@ -3,7 +3,7 @@ import { DurableObject, RpcTarget } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
 import kernel from "unkernel/unkernel.wasm";
-import { guestNetwork, probeRex, pumpGuest, startRemoteRex } from "./guest.ts";
+import { DEFAULT_MEMORY_MIB, guestNetwork, probeRex, pumpGuest, startRemoteRex } from "./guest.ts";
 import {
   closeQuietly,
   formatError,
@@ -33,6 +33,8 @@ interface Env {
   REX_SSH_HANDSHAKE_TIMEOUT_MS?: string | number;
   REX_SSH_IDLE_TIMEOUT_MS?: string | number;
   REX_SSH_MAX_LIFETIME_MS?: string | number;
+  /** Guest RAM in MiB (default DEFAULT_MEMORY_MIB). Cold pages swap to SQLite. */
+  REX_GUEST_MEMORY_MIB?: string | number;
   /** Local testing only: freeze the host clock between event-loop turns like hosted Workers. */
   REX_SIMULATE_FROZEN_CLOCK?: string;
   REX_SSH_DRAIN_TIMEOUT_MS?: string | number;
@@ -43,7 +45,7 @@ type GuestAssets = { getImage(name: string): Promise<Response> };
 const images = ["alpine.erofs", "rex.erofs", "ssh.erofs"] as const;
 const maxSshConnections = 4;
 
-function envMs(value: string | number | undefined, fallback: number): number {
+function envNumber(value: string | number | undefined, fallback: number): number {
   if (value === undefined || value === "") return fallback;
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -112,9 +114,9 @@ export class RexMachine extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     if (env.REX_SIMULATE_FROZEN_CLOCK === "1") simulateFrozenHostClock();
-    const bootTimeoutMs = envMs(env.REX_BOOT_TIMEOUT_MS, 120_000);
-    const stopTimeoutMs = envMs(env.REX_STOP_TIMEOUT_MS, 15_000);
-    const alarmIntervalMs = envMs(env.REX_ALARM_INTERVAL_MS ?? env.REX_HEARTBEAT_INTERVAL_MS, 15_000);
+    const bootTimeoutMs = envNumber(env.REX_BOOT_TIMEOUT_MS, 120_000);
+    const stopTimeoutMs = envNumber(env.REX_STOP_TIMEOUT_MS, 15_000);
+    const alarmIntervalMs = envNumber(env.REX_ALARM_INTERVAL_MS ?? env.REX_HEARTBEAT_INTERVAL_MS, 15_000);
     this.lifecycle = new GuestLifecycle<GuestAssets>({
       storage: this.ctx.storage,
       context: this.ctx,
@@ -246,6 +248,7 @@ export class RexMachine extends DurableObject<Env> {
         hostKey: await this.ctx.storage.get<string>("sshHostKey"),
         saveHostKey: (key: string) => this.ctx.storage.put("sshHostKey", key),
       } : undefined,
+      memoryMiB: envNumber(this.env.REX_GUEST_MEMORY_MIB, DEFAULT_MEMORY_MIB),
       // The guest module may persist its writable disk/lease in DO storage.
       storage: this.ctx.storage,
       context: this.ctx,
@@ -321,7 +324,7 @@ export class RexMachine extends DurableObject<Env> {
       }
       const { vm, generation } = prepared;
       this.noteSsh(id, "guest ready", { ms: elapsed(), generation });
-      const connectTimeoutMs = envMs(this.env.REX_SSH_CONNECT_TIMEOUT_MS, 30_000);
+      const connectTimeoutMs = envNumber(this.env.REX_SSH_CONNECT_TIMEOUT_MS, 30_000);
       const connectAbort = new AbortController();
       const onTransportAbort = () => connectAbort.abort(transportAbort.signal.reason);
       if (transportAbort.signal.aborted) onTransportAbort();
@@ -351,10 +354,10 @@ export class RexMachine extends DurableObject<Env> {
       const result = await runTelemetry(
         Effect.tryPromise(() => pumpGuest(vm, proxyDuplex(socket, guest!, {
           signal: transportAbort.signal,
-          handshakeTimeoutMs: envMs(this.env.REX_SSH_HANDSHAKE_TIMEOUT_MS, 15_000),
-          idleTimeoutMs: envMs(this.env.REX_SSH_IDLE_TIMEOUT_MS, 15 * 60_000),
-          maxLifetimeMs: envMs(this.env.REX_SSH_MAX_LIFETIME_MS, 0),
-          drainTimeoutMs: envMs(this.env.REX_SSH_DRAIN_TIMEOUT_MS, 60_000),
+          handshakeTimeoutMs: envNumber(this.env.REX_SSH_HANDSHAKE_TIMEOUT_MS, 15_000),
+          idleTimeoutMs: envNumber(this.env.REX_SSH_IDLE_TIMEOUT_MS, 15 * 60_000),
+          maxLifetimeMs: envNumber(this.env.REX_SSH_MAX_LIFETIME_MS, 0),
+          drainTimeoutMs: envNumber(this.env.REX_SSH_DRAIN_TIMEOUT_MS, 60_000),
           cleanupTimeoutMs: 5_000,
           onLog: (message, details) => console.log(message, details ?? {}),
         }))).pipe(
@@ -398,7 +401,12 @@ export class RexMachine extends DurableObject<Env> {
       sshConnections: this.sshConnections,
       maxSshConnections,
       sshEvents: this.sshEvents,
-      host: { eventLoopLag: this.eventLoopLag.snapshot(), guestClock: guestClockStats(), disk: dataDiskStats },
+      host: {
+        eventLoopLag: this.eventLoopLag.snapshot(),
+        guestClock: guestClockStats(),
+        disk: dataDiskStats,
+        jit: this.lifecycle.currentVm()?.stats().jit,
+      },
     };
     if (!lifecycle.running) return Response.json({ ...base, running: false });
     const vm = this.lifecycle.currentVm();

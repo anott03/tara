@@ -14,7 +14,11 @@ export type GuestNetworkOption = GuestNetwork | NetDevice | NetBackend | NetSpec
 const rex = "/mnt/rex/rex";
 const runMarker = "TARA_REX_PTY_OK";
 
-export const DEFAULT_MEMORY_MIB = 96;
+// A Durable Object isolate is limited to 128 MB, and the guest's RAM is one
+// fixed allocation within it. 96 MiB left too little headroom and the isolate
+// was reset under load; 64 MiB relies on the SQLite-backed swapfile instead.
+export const DEFAULT_MEMORY_MIB = 64;
+const MIN_FREE_KBYTES = 4096;
 export const DEFAULT_SWAP_MIB = 128;
 
 export type GuestSwapMode = "zswap" | "zram" | "none";
@@ -156,6 +160,10 @@ async function bootGuest(
       networks.set(vm, options.net);
     }
     steps.linux = await command(vm, "uname", ["-sm"], "user", AbortSignal.timeout(10_000));
+    // EROFS decompresses lz4 clusters with allocations that may fail rather
+    // than reclaim. In a small guest under memory pressure that fails page
+    // reads of /mnt/rex (programs then die of SIGBUS); keep a larger reserve.
+    await command(vm, "/bin/sh", ["-c", `echo ${MIN_FREE_KBYTES} > /proc/sys/vm/min_free_kbytes`], "root");
     setStage("mount Rex disk");
     await command(vm, "mkdir", ["-p", "/mnt/rex"], "root");
     try {

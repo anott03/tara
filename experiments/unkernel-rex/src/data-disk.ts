@@ -9,7 +9,18 @@ export const dataDiskStats = {
   reads: 0, writes: 0, zeroes: 0, flushes: 0, pagesRead: 0, pagesWritten: 0,
   // Synchronous SQLite time on the Durable Object thread.
   sqlTransactions: 0, sqlReadMs: 0, sqlWriteMs: 0, maxSqlWriteMs: 0,
+  // A host-side storage error becomes a guest I/O error, after which ext4
+  // remounts the disk read-only. Keep the host's reason.
+  errors: 0, lastError: undefined as string | undefined, lastErrorAt: undefined as number | undefined,
 };
+
+function recordDiskError(operation: string, error: unknown): never {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  dataDiskStats.errors++;
+  dataDiskStats.lastError = `${operation}: ${message}`;
+  dataDiskStats.lastErrorAt = Date.now();
+  throw error;
+}
 
 interface PageStore {
   readonly size: number;
@@ -129,19 +140,28 @@ class SqlPageStore implements PageStore {
 
   read(page: number): Uint8Array {
     const started = performance.now();
-    const [row] = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM guest_disk_pages WHERE page = ?", page).toArray();
+    let row: { data: ArrayBuffer } | undefined;
+    try {
+      [row] = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM guest_disk_pages WHERE page = ?", page).toArray();
+    } catch (error) {
+      recordDiskError(`read page ${page}`, error);
+    }
     dataDiskStats.sqlReadMs += performance.now() - started;
     return row ? new Uint8Array(row.data) : zeroPage;
   }
 
   write(updates: ReadonlyArray<[page: number, data: Uint8Array | null]>) {
     const started = performance.now();
-    this.storage.transactionSync(() => {
-      for (const [page, data] of updates) {
-        if (data) {this.sql.exec("INSERT OR REPLACE INTO guest_disk_pages (page, data) VALUES (?, ?)", page, data);}
-        else {this.sql.exec("DELETE FROM guest_disk_pages WHERE page = ?", page);}
-      }
-    });
+    try {
+      this.storage.transactionSync(() => {
+        for (const [page, data] of updates) {
+          if (data) {this.sql.exec("INSERT OR REPLACE INTO guest_disk_pages (page, data) VALUES (?, ?)", page, data);}
+          else {this.sql.exec("DELETE FROM guest_disk_pages WHERE page = ?", page);}
+        }
+      });
+    } catch (error) {
+      recordDiskError(`write ${updates.length} pages`, error);
+    }
     const elapsed = performance.now() - started;
     dataDiskStats.sqlTransactions++;
     dataDiskStats.sqlWriteMs += elapsed;
@@ -149,7 +169,11 @@ class SqlPageStore implements PageStore {
   }
 
   clear(from: number, to: number) {
-    this.sql.exec("DELETE FROM guest_disk_pages WHERE page >= ? AND page < ?", from, to);
+    try {
+      this.sql.exec("DELETE FROM guest_disk_pages WHERE page >= ? AND page < ?", from, to);
+    } catch (error) {
+      recordDiskError(`clear pages ${from}-${to}`, error);
+    }
   }
 }
 

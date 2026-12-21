@@ -105,6 +105,7 @@ export class RexMachine extends DurableObject<Env> {
   private readonly eventLoopLag = new EventLoopLag();
   private readonly lifecycle: GuestLifecycle<GuestAssets>;
   private sshConnections = 0;
+  private reportedDiskErrors = 0;
   private sshSequence = 0;
   /** Recent SSH connection stages, exposed by /remote/diagnostics. */
   private readonly sshEvents: { at: string; id: number; event: string; detail?: unknown }[] = [];
@@ -142,6 +143,10 @@ export class RexMachine extends DurableObject<Env> {
           signal,
         });
         const result = await pumpGuest(vm, exec);
+        if (dataDiskStats.errors > this.reportedDiskErrors) {
+          this.reportedDiskErrors = dataDiskStats.errors;
+          console.error("Guest data disk error", { errors: dataDiskStats.errors, lastError: dataDiskStats.lastError });
+        }
         if (result.exitCode !== 0) {
           throw new Error(`heartbeat exit ${result.exitCode}: ${result.stderr || result.stdout}`);
         }

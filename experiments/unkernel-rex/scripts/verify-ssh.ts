@@ -34,6 +34,7 @@ interface Options {
   httpPort?: number;
   storageDir?: string;
   preventEviction: boolean;
+  simulateFrozenClock: boolean;
   rexBin?: string;
 }
 interface RunResult {
@@ -94,7 +95,8 @@ Native Rex-over-SSH reliability checks.
   --ssh-port N                Local workerd TCP port (default 12722)
   --http-port N               Local workerd HTTP port (default 12723)
   --storage-dir DIR           Local workerd durable-object localDisk directory
-  --prevent-eviction          Set workerd DO preventEviction=true locally`;
+  --prevent-eviction          Set workerd DO preventEviction=true locally
+  --simulate-frozen-clock     Freeze the local host clock between event-loop turns, as hosted Workers do`;
 
 function parseNumber(flag: string, value: string) {
   const number = Number(value);
@@ -103,7 +105,7 @@ function parseNumber(flag: string, value: string) {
 }
 
 function parseArgs(argv: string[]): Options {
-  const options: Options = { local: false, knownHostsExplicit: false, timeoutMs: 60_000, heartbeatMs: 1_000, disconnectMs: 3_500, allowStop: false, skipDisk: false, idleProbeMs: 0, preventEviction: false };
+  const options: Options = { local: false, knownHostsExplicit: false, timeoutMs: 60_000, heartbeatMs: 1_000, disconnectMs: 3_500, allowStop: false, skipDisk: false, idleProbeMs: 0, preventEviction: false, simulateFrozenClock: false };
   for (let index = 0; index < argv.length; index++) {
     let arg = argv[index];
     let inline: string | undefined;
@@ -124,6 +126,7 @@ function parseArgs(argv: string[]): Options {
       case "--allow-stop": options.allowStop = true; break;
       case "--skip-disk": options.skipDisk = true; break;
       case "--prevent-eviction": options.preventEviction = true; break;
+      case "--simulate-frozen-clock": options.simulateFrozenClock = true; break;
       case "--ssh-url": options.sshUrl = value(); break;
       case "--management-url": options.managementUrl = value(); break;
       case "--probe-token": options.probeToken = value(); break;
@@ -321,7 +324,7 @@ async function main() {
   const stateDir = resolve(options.stateDir ?? join(experimentRoot, ".artifacts/verify-ssh", runId));
   for (const dir of ["bin", "home", "state", "config", "cache", "data"]) await mkdir(join(stateDir, dir), { recursive: true });
   const local: LocalWorkerd | undefined = options.local
-    ? await startLocalWorkerd({ sshPort: options.sshPort, httpPort: options.httpPort, storageDir: options.storageDir, preventEviction: options.preventEviction })
+    ? await startLocalWorkerd({ sshPort: options.sshPort, httpPort: options.httpPort, storageDir: options.storageDir, preventEviction: options.preventEviction, simulateFrozenClock: options.simulateFrozenClock })
     : undefined;
   const sshUrl = options.local ? local!.sshUrl : options.sshUrl!;
   const managementUrl = options.local ? local!.httpUrl : options.managementUrl;

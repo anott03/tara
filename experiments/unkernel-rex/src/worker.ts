@@ -1,4 +1,4 @@
-import "./workerd-clock.ts";
+import { guestClockStats, simulateFrozenHostClock } from "./workerd-clock.ts";
 import { DurableObject, RpcTarget } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
@@ -33,6 +33,8 @@ interface Env {
   REX_SSH_HANDSHAKE_TIMEOUT_MS?: string | number;
   REX_SSH_IDLE_TIMEOUT_MS?: string | number;
   REX_SSH_MAX_LIFETIME_MS?: string | number;
+  /** Local testing only: freeze the host clock between event-loop turns like hosted Workers. */
+  REX_SIMULATE_FROZEN_CLOCK?: string;
   REX_SSH_DRAIN_TIMEOUT_MS?: string | number;
 }
 
@@ -109,6 +111,7 @@ export class RexMachine extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    if (env.REX_SIMULATE_FROZEN_CLOCK === "1") simulateFrozenHostClock();
     const bootTimeoutMs = envMs(env.REX_BOOT_TIMEOUT_MS, 120_000);
     const stopTimeoutMs = envMs(env.REX_STOP_TIMEOUT_MS, 15_000);
     const alarmIntervalMs = envMs(env.REX_ALARM_INTERVAL_MS ?? env.REX_HEARTBEAT_INTERVAL_MS, 15_000);
@@ -394,7 +397,7 @@ export class RexMachine extends DurableObject<Env> {
       sshConnections: this.sshConnections,
       maxSshConnections,
       sshEvents: this.sshEvents,
-      host: { eventLoopLag: this.eventLoopLag.snapshot(), disk: dataDiskStats },
+      host: { eventLoopLag: this.eventLoopLag.snapshot(), guestClock: guestClockStats(), disk: dataDiskStats },
     };
     if (!lifecycle.running) return Response.json({ ...base, running: false });
     const vm = this.lifecycle.currentVm();

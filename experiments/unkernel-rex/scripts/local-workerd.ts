@@ -18,6 +18,8 @@ export interface LocalWorkerdOptions {
   workDir?: string;
   storageDir?: string;
   preventEviction?: boolean;
+  /** Freeze the host clock between event-loop turns, as hosted Workers do. */
+  simulateFrozenClock?: boolean;
 }
 
 export interface LocalWorkerd {
@@ -106,6 +108,7 @@ async function writeConfig(options: {
   publicKey: string;
   storageDir?: string;
   preventEviction?: boolean;
+  simulateFrozenClock?: boolean;
 }) {
   const files = await walkFiles(options.bundleDir);
   files.sort((a, b) => (a === "worker.js" ? -1 : b === "worker.js" ? 1 : a.localeCompare(b)));
@@ -129,7 +132,8 @@ const config :Workerd.Config = (
         (name = "MACHINE", durableObjectNamespace = "RexMachine"),
         (name = "ASSETS", service = "assets"),
         (name = "REX_SSH_PUBLIC_KEY", text = ${JSON.stringify(options.publicKey)}),
-        (name = "REX_PROBE_TOKEN", text = ${JSON.stringify(probeToken)})
+        (name = "REX_PROBE_TOKEN", text = ${JSON.stringify(probeToken)})${options.simulateFrozenClock ? `,
+        (name = "REX_SIMULATE_FROZEN_CLOCK", text = "1")` : ""}
       ],
       durableObjectNamespaces = [
         (className = "RexMachine", uniqueKey = "tara-verify-local", enableSql = true${preventEviction})
@@ -196,7 +200,11 @@ export async function startLocalWorkerd(options: LocalWorkerdOptions = {}): Prom
   if (!/^ssh-ed25519 [A-Za-z0-9+/=]+/.test(publicKey)) throw new Error(`Invalid local public key ${publicKeyPath}`);
 
   await buildBundle(bundleDir);
-  await writeConfig({ bundleDir, sshPort, httpPort, publicKey, storageDir, preventEviction: options.preventEviction });
+  await writeConfig({
+    bundleDir, sshPort, httpPort, publicKey, storageDir,
+    preventEviction: options.preventEviction,
+    simulateFrozenClock: options.simulateFrozenClock,
+  });
 
   const logStream = createWriteStream(logPath, { flags: "w" });
   const child = spawn(workerdPath, ["serve", join(bundleDir, "local.capnp")], {
@@ -281,6 +289,7 @@ if (isMain) {
     storageDir,
     workDir,
     preventEviction: args.includes("--prevent-eviction"),
+    simulateFrozenClock: args.includes("--simulate-frozen-clock"),
   });
   console.log(JSON.stringify({
     pid: local.pid,

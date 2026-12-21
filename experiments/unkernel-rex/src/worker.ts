@@ -64,6 +64,9 @@ class GuestAssetSource extends RpcTarget {
 export class RexMachine extends DurableObject<Env> {
   private readonly lifecycle: GuestLifecycle<GuestAssets>;
   private sshConnections = 0;
+  private sshSequence = 0;
+  /** Recent SSH connection stages, exposed by /remote/diagnostics. */
+  private readonly sshEvents: { at: string; id: number; event: string; detail?: unknown }[] = [];
   private readonly activeTransports = new Set<AbortController>();
   private readonly networkKeepers = new Map<KernelHandle, AbortController>();
 
@@ -221,10 +224,25 @@ export class RexMachine extends DurableObject<Env> {
     return vm;
   }
 
+  private noteSsh(id: number, event: string, detail?: unknown) {
+    this.sshEvents.push({ at: new Date().toISOString(), id, event, ...(detail === undefined ? null : { detail }) });
+    if (this.sshEvents.length > 50) this.sshEvents.shift();
+    console.log("[ssh]", id, event, detail ?? "");
+  }
+
+  /** Lets the Worker's connect() handler report failures that happen outside the DO. */
+  async recordSshEvent(event: string, detail?: string) {
+    this.noteSsh(0, event, detail);
+  }
+
   async ssh(socket: Socket, assets: GuestAssets) {
+    const id = ++this.sshSequence;
+    const startedAt = Date.now();
+    const elapsed = () => Date.now() - startedAt;
+    this.noteSsh(id, "received", { active: this.sshConnections });
     if (!this.env.REX_SSH_PUBLIC_KEY) throw new Error("SSH disabled");
     if (this.sshConnections >= maxSshConnections) {
-      console.warn("SSH connection rejected: connection limit", { active: this.sshConnections });
+      this.noteSsh(id, "rejected: connection limit", { active: this.sshConnections });
       await closeQuietly(() => socket.close());
       return;
     }
@@ -239,9 +257,11 @@ export class RexMachine extends DurableObject<Env> {
       () => {
         // Once proxying, the readable/writable pumps handle half-close and
         // resets without treating a client FIN as a full close.
+        this.noteSsh(id, "client socket closed", { ms: elapsed(), proxyStarted });
         if (!proxyStarted) abortTransport("Client socket closed");
       },
-      () => {
+      (error: unknown) => {
+        this.noteSsh(id, "client socket errored", { ms: elapsed(), proxyStarted, error: formatError(error) });
         if (!proxyStarted) abortTransport("Client socket closed");
       },
     );
@@ -253,8 +273,12 @@ export class RexMachine extends DurableObject<Env> {
           Effect.withSpan("RexMachine.ssh.prepare"),
         ),
       );
-      if (transportAbort.signal.aborted) return;
+      if (transportAbort.signal.aborted) {
+        this.noteSsh(id, "aborted after prepare", { ms: elapsed(), reason: formatError(transportAbort.signal.reason) });
+        return;
+      }
       const { vm, generation } = prepared;
+      this.noteSsh(id, "guest ready", { ms: elapsed(), generation });
       const connectTimeoutMs = envMs(this.env.REX_SSH_CONNECT_TIMEOUT_MS, 30_000);
       const connectAbort = new AbortController();
       const onTransportAbort = () => connectAbort.abort(transportAbort.signal.reason);
@@ -276,9 +300,13 @@ export class RexMachine extends DurableObject<Env> {
       } finally {
         transportAbort.signal.removeEventListener("abort", onTransportAbort);
       }
-      if (transportAbort.signal.aborted) return;
+      if (transportAbort.signal.aborted) {
+        this.noteSsh(id, "aborted after guest connect", { ms: elapsed(), reason: formatError(transportAbort.signal.reason) });
+        return;
+      }
+      this.noteSsh(id, "guest sshd connected", { ms: elapsed() });
       proxyStarted = true;
-      await runTelemetry(
+      const result = await runTelemetry(
         Effect.tryPromise(() => pumpGuest(vm, proxyDuplex(socket, guest!, {
           signal: transportAbort.signal,
           handshakeTimeoutMs: envMs(this.env.REX_SSH_HANDSHAKE_TIMEOUT_MS, 15_000),
@@ -293,6 +321,10 @@ export class RexMachine extends DurableObject<Env> {
           }),
         ),
       );
+      this.noteSsh(id, "proxy ended", { ms: elapsed(), ...result });
+    } catch (error) {
+      this.noteSsh(id, "failed", { ms: elapsed(), error: formatError(error) });
+      throw error;
     } finally {
       abortTransport("SSH connection finished");
       this.activeTransports.delete(transportAbort);
@@ -323,6 +355,7 @@ export class RexMachine extends DurableObject<Env> {
       ...lifecycle,
       sshConnections: this.sshConnections,
       maxSshConnections,
+      sshEvents: this.sshEvents,
     };
     if (!lifecycle.running) return Response.json({ ...base, running: false });
     const vm = this.lifecycle.currentVm();
@@ -419,6 +452,7 @@ export default {
       await env.MACHINE.getByName("rex-probe").ssh(socket, new GuestAssetSource(env.ASSETS));
     } catch (error) {
       if (!isAbortError(error)) console.error("SSH connection", formatError(error));
+      await env.MACHINE.getByName("rex-probe").recordSshEvent("worker connect() failed", formatError(error)).catch(() => {});
     } finally {
       await closeQuietly(() => socket.close());
     }

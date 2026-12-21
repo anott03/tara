@@ -46,6 +46,8 @@ export default Stack(
     const sshIdleTimeout = yield* Config.Int("REX_SSH_IDLE_TIMEOUT_MS").pipe(Config.withDefault(15 * 60_000));
     const heartbeatInterval = yield* Config.Int("REX_ALARM_INTERVAL_MS").pipe(Config.withDefault(15_000));
     const guestMemory = yield* Config.Int("REX_GUEST_MEMORY_MIB").pipe(Config.withDefault(64));
+    const agentModel = yield* Config.String("REX_AGENT_MODEL").pipe(Config.withDefault("@cf/deepseek-ai/deepseek-v4.1-flash-1214"));
+    const aiGatewayId = yield* Config.String("REX_AI_GATEWAY_ID").pipe(Config.withDefault(""));
     if (guestMemory < 48 || guestMemory > 112) {
       throw new Error("REX_GUEST_MEMORY_MIB must be between 48 and 112 (the Durable Object isolate limit is 128 MB)");
     }
@@ -145,6 +147,10 @@ export default Stack(
       },
       env: {
         MACHINE: DurableObject("RexMachine"),
+        AGENT: DurableObject("RexAgent"),
+        AI: Workers.AI(),
+        REX_AGENT_MODEL: agentModel,
+        REX_AI_GATEWAY_ID: aiGatewayId,
         REX_PROBE_TOKEN: token,
         REX_ALLOWED_IPS: allowedIps,
         REX_REMOTE_TOKEN: remoteToken,

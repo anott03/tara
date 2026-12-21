@@ -24,6 +24,8 @@ export interface LocalWorkerdOptions {
   guestMemoryMiB?: number;
   /** Send Cloudflare destinations through the fetch bridge, as hosted Workers must. */
   simulateHostedEgress?: boolean;
+  /** Give the coding agent a scripted model (POST /agent/faux) instead of Workers AI. */
+  agentFaux?: boolean;
 }
 
 export interface LocalWorkerd {
@@ -115,6 +117,7 @@ async function writeConfig(options: {
   simulateFrozenClock?: boolean;
   guestMemoryMiB?: number;
   simulateHostedEgress?: boolean;
+  agentFaux?: boolean;
 }) {
   const files = await walkFiles(options.bundleDir);
   files.sort((a, b) => (a === "worker.js" ? -1 : b === "worker.js" ? 1 : a.localeCompare(b)));
@@ -136,15 +139,18 @@ const config :Workerd.Config = (
       compatibilityFlags = ["nodejs_compat", "no_handle_cross_request_promise_resolution"],
       bindings = [
         (name = "MACHINE", durableObjectNamespace = "RexMachine"),
+        (name = "AGENT", durableObjectNamespace = "RexAgent"),
         (name = "ASSETS", service = "assets"),
         (name = "REX_SSH_PUBLIC_KEY", text = ${JSON.stringify(options.publicKey)}),
         (name = "REX_PROBE_TOKEN", text = ${JSON.stringify(probeToken)})${options.simulateFrozenClock ? `,
         (name = "REX_SIMULATE_FROZEN_CLOCK", text = "1")` : ""}${options.guestMemoryMiB ? `,
         (name = "REX_GUEST_MEMORY_MIB", text = "${options.guestMemoryMiB}")` : ""}${options.simulateHostedEgress ? `,
-        (name = "REX_SIMULATE_HOSTED_EGRESS", text = "1")` : ""}
+        (name = "REX_SIMULATE_HOSTED_EGRESS", text = "1")` : ""}${options.agentFaux ? `,
+        (name = "REX_AGENT_FAUX", text = "1")` : ""}
       ],
       durableObjectNamespaces = [
-        (className = "RexMachine", uniqueKey = "tara-verify-local", enableSql = true${preventEviction})
+        (className = "RexMachine", uniqueKey = "tara-verify-local", enableSql = true${preventEviction}),
+        (className = "RexAgent", uniqueKey = "tara-verify-local-agent", enableSql = true)
       ],
       durableObjectStorage = ${storage}
     )),
@@ -214,6 +220,7 @@ export async function startLocalWorkerd(options: LocalWorkerdOptions = {}): Prom
     simulateFrozenClock: options.simulateFrozenClock,
     guestMemoryMiB: options.guestMemoryMiB,
     simulateHostedEgress: options.simulateHostedEgress,
+    agentFaux: options.agentFaux,
   });
 
   const logStream = createWriteStream(logPath, { flags: "w" });

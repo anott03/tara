@@ -152,6 +152,24 @@ The harness uses the installed Rex CLI's `send` plus `send-key enter` rather tha
 
 If TCP connection establishment itself times out, test `ssh -4` and `ssh -6` separately. If the client network blocks outbound TCP/22, set `REX_SPECTRUM_PORT=443` and redeploy, then connect to `ssh://user@rex.example.com:443`. This changes the Spectrum edge port only; the guest still speaks native SSH on port 2222.
 
+### Coding agent in its own Durable Object
+
+Coding agents such as opencode or pi do not fit in the 64 MiB guest. Instead, `src/agent.ts` runs the [Pi Durable](https://developers.cloudflare.com/agents/harnesses/pi/) agent loop (`PiHarness` from the Agents SDK) in a separate `RexAgent` Durable Object, with its own memory budget. Its tools act on the guest through `RexMachine.guestExec()`: `read_file`, `write_file`, `edit_file`, `list_files`, `grep`, `run`, and Rex sessions for long-running work (`start_process`, `process_output`, `stop_process`, `list_processes`). Background processes appear as Rex sessions, so you can attach to them in Rex for Mac. The guest owns its ext4 disk; the agent never writes the SQLite pages directly. A tool call boots the guest if it is not running.
+
+The agent's run survives resets of either object. Pi stores its progress in the `RexAgent` SQLite database and an alarm restarts an interrupted run. An interrupted `run`, `edit_file` or process tool is reported to the model rather than repeated; read-only tools and `write_file` (a whole-file replacement) rerun. Processes in the guest still end when the guest restarts.
+
+The model defaults to `@cf/deepseek-ai/deepseek-v4.1-flash-1214` on Workers AI (`REX_AGENT_MODEL`); set `REX_AI_GATEWAY_ID` to route requests through an AI Gateway. The API is under `/agent/` with the probe bearer token, and `scripts/agent.ts` is a small client:
+
+```sh
+export REX_URL="https://your-worker.workers.dev" REX_PROBE_TOKEN="…"
+node scripts/agent.ts "Create ~/demo with a hello-world script and run it"
+node scripts/agent.ts --messages   # transcript
+node scripts/agent.ts --status     # busy / queued
+node scripts/agent.ts --abort
+```
+
+Locally, `startLocalWorkerd({ agentFaux: true })` gives the agent a scripted model (`POST /agent/faux` with tool-call and text steps). With it, all ten tools passed against a 64 MiB guest under the hosted-style clock and egress, and a run killed with SIGKILL mid-tool resumed after restart, reported the interrupted command to the model, and finished. Workers AI itself has not been exercised locally.
+
 ## 2. Durable Object plus a Container per workspace
 
 The DO owns a revisioned checkout checkpoint. A local Docker-backed Linux container serves the HTML preview and sends revision events over WebSocket. An edit with a stale revision receives `409`. Opening a preview reapplies the saved checkpoint, including after a container is destroyed. The checkpoint covers a title and message; it is not a general filesystem snapshot or a saved process.

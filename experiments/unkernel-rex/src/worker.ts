@@ -5,6 +5,8 @@ import * as Effect from "effect/Effect";
 import kernel from "unkernel/unkernel.wasm";
 import { DEFAULT_MEMORY_MIB, guestNetwork, probeRex, pumpGuest, startRemoteRex } from "./guest.ts";
 import { guestEgressStats } from "./network.ts";
+import { tail, type GuestExecRequest, type GuestExecResult } from "./guest-exec.ts";
+import type { FauxStep, RexAgent } from "./agent.ts";
 import {
   closeQuietly,
   formatError,
@@ -19,9 +21,12 @@ import { runTelemetry } from "./telemetry.ts";
 import { bridgeWebSocket } from "./websocket.ts";
 import type { GuestSocket, KernelHandle } from "unkernel/web";
 
+export { RexAgent } from "./agent.ts";
+
 interface Env {
   ASSETS: Fetcher;
   MACHINE: DurableObjectNamespace<RexMachine>;
+  AGENT?: DurableObjectNamespace<RexAgent>;
   REX_PROBE_TOKEN?: string;
   REX_ALLOWED_IPS?: string;
   REX_REMOTE_TOKEN?: string;
@@ -392,6 +397,47 @@ export class RexMachine extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Run a shell script in the guest for the coding agent (src/agent.ts), as
+   * `user` in /home/user unless `cwd` says otherwise. `args` become $1, $2,
+   * … so callers never interpolate paths or text into the script. Boots the
+   * guest if needed. Output is truncated to its last `maxOutputBytes`.
+   */
+  async guestExec(request: GuestExecRequest): Promise<GuestExecResult> {
+    const { vm } = await this.lifecycle.ensure(new GuestAssetSource(this.env.ASSETS));
+    const timeoutMs = Math.min(Math.max(request.timeoutMs ?? 120_000, 1000), 15 * 60_000);
+    const maxOutputBytes = request.maxOutputBytes ?? 64 * 1024;
+    const started = Date.now();
+    try {
+      const result = await pumpGuest(vm, vm.exec("/bin/sh", ["-c", request.script, "sh", ...(request.args ?? [])], {
+        user: "user",
+        cwd: request.cwd ?? "/home/user",
+        env: { HOME: "/home/user", USER: "user", LOGNAME: "user", PATH: "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin", TERM: "dumb" },
+        ...(request.input === undefined ? null : { input: request.input }),
+        maxBuffer: 16 * 1024 * 1024,
+        signal: AbortSignal.timeout(timeoutMs),
+      }));
+      return {
+        exitCode: result.exitCode,
+        signal: result.signal,
+        stdout: tail(result.stdout, maxOutputBytes),
+        stderr: tail(result.stderr, maxOutputBytes),
+        durationMs: Date.now() - started,
+        timedOut: false,
+      };
+    } catch (error) {
+      const timedOut = Date.now() - started >= timeoutMs;
+      return {
+        exitCode: null,
+        signal: null,
+        stdout: "",
+        stderr: timedOut ? `Timed out after ${timeoutMs} ms` : formatError(error),
+        durationMs: Date.now() - started,
+        timedOut,
+      };
+    }
+  }
+
   async sshFingerprint() {
     if (!this.env.REX_SSH_PUBLIC_KEY) return undefined;
     const vm = this.lifecycle.currentVm();
@@ -503,6 +549,72 @@ export class RexMachine extends DurableObject<Env> {
   }
 }
 
+/** A wait in seconds from a request, as milliseconds, capped at 5 minutes. */
+function seconds(value: unknown, fallback: number) {
+  return Math.min(Math.max(Number(value ?? fallback) || 0, 0), 300) * 1000;
+}
+
+async function readJson<T>(request: Request): Promise<T | undefined> {
+  try {
+    return await request.json<T>();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The coding agent's HTTP API, behind the probe token:
+ *   POST /agent/prompt   {"prompt": "...", "waitSeconds"?: n} → {operationId, ...result if done}
+ *   GET  /agent/wait?operation=ID&seconds=n                  → result, or {status: "running"}
+ *   GET  /agent/messages                                     → the transcript
+ *   GET  /agent/status                                       → {busy, pending}
+ *   POST /agent/abort
+ *   POST /agent/faux     [steps]                             (local tests with REX_AGENT_FAUX=1)
+ */
+async function handleAgent(request: Request, env: Env): Promise<Response> {
+  if (!env.REX_PROBE_TOKEN || request.headers.get("authorization") !== `Bearer ${env.REX_PROBE_TOKEN}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  if (!env.AGENT) return Response.json({ error: "The agent is not deployed" }, { status: 404 });
+  const agent = env.AGENT.getByName("rex-agent");
+  const { pathname, searchParams } = new URL(request.url);
+  const route = `${request.method} ${pathname}`;
+  try {
+    switch (route) {
+      case "POST /agent/prompt": {
+        const body = await readJson<{ prompt?: string; operationId?: string; waitSeconds?: number }>(request);
+        if (!body?.prompt) return Response.json({ error: "prompt is required" }, { status: 400 });
+        const { operationId } = await agent.submit(body.prompt, body.operationId);
+        const waitMs = seconds(body.waitSeconds, 0);
+        return Response.json(waitMs ? await agent.wait(operationId, waitMs) : { operationId, status: "queued" });
+      }
+      case "GET /agent/wait": {
+        const operationId = searchParams.get("operation");
+        if (!operationId) return Response.json({ error: "operation is required" }, { status: 400 });
+        return Response.json(await agent.wait(operationId, seconds(searchParams.get("seconds"), 25)));
+      }
+      case "GET /agent/messages":
+        return Response.json(await agent.messages());
+      case "GET /agent/status":
+        return Response.json(await agent.status());
+      case "POST /agent/abort":
+        await agent.abortWork();
+        return Response.json({ ok: true });
+      case "POST /agent/faux": {
+        const steps = await readJson<Array<FauxStep>>(request);
+        if (!Array.isArray(steps)) return Response.json({ error: "Expected an array of steps" }, { status: 400 });
+        await agent.setFauxScript(steps);
+        return Response.json({ ok: true });
+      }
+      default:
+        return new Response("Not found", { status: 404 });
+    }
+  } catch (error) {
+    console.error("Agent request", route, formatError(error));
+    return Response.json({ error: formatError(error) }, { status: 500 });
+  }
+}
+
 export default {
   async connect(socket: Socket, env: Env) {
     try {
@@ -523,6 +635,7 @@ export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url);
     const { pathname } = url;
+    if (pathname.startsWith("/agent/")) return handleAgent(request, env);
     const diagnostics = pathname === "/probe/assets" && request.method === "GET";
     const remoteControl = ["/remote/start", "/remote/stop", "/remote/check", "/remote/diagnostics"].includes(pathname);
     const ip = request.headers.get("cf-connecting-ip");

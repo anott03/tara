@@ -274,6 +274,7 @@ export class RexMachine extends DurableObject<Env> {
   /** Lets the Worker's connect() handler report failures that happen outside the DO. */
   async recordSshEvent(event: string, detail?: string) {
     this.noteSsh(0, event, detail);
+    if (detail) await this.lifecycle.notePlatformError(`${event}: ${detail}`);
   }
 
   async ssh(socket: Socket, assets: GuestAssets) {

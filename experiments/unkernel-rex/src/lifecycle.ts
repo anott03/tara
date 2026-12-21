@@ -12,6 +12,30 @@ export interface LifecycleExit {
   unexpected: boolean;
 }
 
+/**
+ * One guest kernel generation. Persisted, so it survives a Durable Object
+ * reset: a generation the next boot finds without an `end` was lost to a
+ * reset of the object, not to a guest exit or stop.
+ */
+export interface GenerationRecord {
+  generation: number;
+  reason: string;
+  bootedAt: number;
+  /** Last successful heartbeat; bounds when a reset happened. */
+  lastAliveAt?: number;
+  endedAt?: number;
+  end?: string;
+}
+
+/** A platform error seen by the Worker, such as Cloudflare resetting the object. */
+export interface PlatformError {
+  at: number;
+  message: string;
+}
+
+const maxHistory = 20;
+const maxPlatformErrors = 10;
+
 export interface LifecycleDiagnostics {
   state: LifecycleState;
   generation: number;
@@ -34,6 +58,8 @@ export interface LifecycleDiagnostics {
   heartbeatFailures: number;
   guestUptime?: string;
   alarmAt?: number | null;
+  history: Array<GenerationRecord>;
+  platformErrors: Array<PlatformError>;
 }
 
 export interface GuestLifecycleOptions<Assets> {
@@ -59,6 +85,8 @@ interface PersistedLifecycle {
   lastBootAt?: number;
   lastStopAt?: number;
   lastError?: string;
+  history?: Array<GenerationRecord>;
+  platformErrors?: Array<PlatformError>;
 }
 
 interface BootResult {
@@ -154,6 +182,8 @@ export class GuestLifecycle<Assets> {
 
   private state: LifecycleState = "cold";
   private generation = 0;
+  private history: Array<GenerationRecord> = [];
+  private platformErrors: Array<PlatformError> = [];
   private vm?: KernelHandle;
   private bootPromise?: Promise<BootResult>;
   private stopPromise?: Promise<void>;
@@ -202,6 +232,36 @@ export class GuestLifecycle<Assets> {
     this.log(`[lifecycle] ${scope}: ${this.lastError}`, { generation: this.generation, state: this.state });
   }
 
+  private recordBoot(generation: number, reason: string) {
+    const previous = this.history.at(-1);
+    if (previous && previous.end === undefined) {
+      previous.end = "object reset: no guest exit or stop was recorded";
+    }
+    this.history.push({ generation, reason, bootedAt: this.bootedAt ?? this.now() });
+    if (this.history.length > maxHistory) {
+      this.history.splice(0, this.history.length - maxHistory);
+    }
+  }
+
+  private recordEnd(generation: number, end: string) {
+    const record = this.history.find((entry) => entry.generation === generation);
+    if (record && record.end === undefined) {
+      record.end = end;
+      record.endedAt = this.now();
+      void this.persist();
+    }
+  }
+
+  /** Record an error the Worker saw from the platform, e.g. an object reset. */
+  async notePlatformError(message: string): Promise<void> {
+    await this.loadPersisted();
+    this.platformErrors.push({ at: this.now(), message });
+    if (this.platformErrors.length > maxPlatformErrors) {
+      this.platformErrors.splice(0, this.platformErrors.length - maxPlatformErrors);
+    }
+    await this.persist();
+  }
+
   private async loadPersisted(): Promise<void> {
     if (this.loaded) {
       return;
@@ -217,6 +277,12 @@ export class GuestLifecycle<Assets> {
           this.bootedAt ??= saved.lastBootAt;
           this.stoppedAt ??= saved.lastStopAt;
           this.lastError ??= saved.lastError;
+          if (!this.history.length && Array.isArray(saved.history)) {
+            this.history = saved.history;
+          }
+          if (!this.platformErrors.length && Array.isArray(saved.platformErrors)) {
+            this.platformErrors = saved.platformErrors;
+          }
         }
       } catch (error) {
         this.noteError("load", error);
@@ -234,6 +300,8 @@ export class GuestLifecycle<Assets> {
       lastBootAt: this.bootedAt,
       lastStopAt: this.stoppedAt,
       lastError: this.lastError,
+      history: this.history,
+      platformErrors: this.platformErrors,
     };
     const run = this.persistQueue.then(async () => {
       if (!this.options.storage) {
@@ -328,6 +396,7 @@ export class GuestLifecycle<Assets> {
       this.lastHeartbeatAt = this.bootedAt;
       this.lastHeartbeatError = undefined;
       this.guestUptime = undefined;
+      this.recordBoot(generation, reason);
       const exitWatch = vm.exited.then(
         (result) => this.handleExit(generation, result.code, result.reason, result.kind),
         (error: unknown) => this.handleExit(generation, -1, formatError(error), "error"),
@@ -387,6 +456,9 @@ export class GuestLifecycle<Assets> {
       unexpected: this.state !== "stopping",
     };
     this.lastExit = exit;
+    this.recordEnd(generation, exit.unexpected
+      ? `guest exited (${kind}, code ${code}): ${reason}`
+      : "stopped");
     if (this.state === "stopping") {
       return;
     }
@@ -464,6 +536,7 @@ export class GuestLifecycle<Assets> {
         this.stoppedAt = this.now();
       }
       this.desiredRunning = false;
+      this.recordEnd(generation, stopError ? `stopped (error: ${formatError(stopError)})` : "stopped");
       await this.persist();
       this.log(`[lifecycle] stopped generation ${generation}${stopError ? ` (error: ${formatError(stopError)})` : ""}`, {
         generation,
@@ -524,6 +597,11 @@ export class GuestLifecycle<Assets> {
       }
       this.lastHeartbeatAt = this.now();
       this.heartbeatCount++;
+      const current = this.history.at(-1);
+      if (current?.generation === generation && current.end === undefined) {
+        current.lastAliveAt = this.lastHeartbeatAt;
+        void this.persist();
+      }
       this.lastHeartbeatError = undefined;
       if (typeof result === "string") {
         this.guestUptime = result.trim();
@@ -612,6 +690,8 @@ export class GuestLifecycle<Assets> {
       heartbeatFailures: this.heartbeatFailures,
       guestUptime: this.guestUptime,
       alarmAt,
+      history: this.history,
+      platformErrors: this.platformErrors,
     };
   }
 
